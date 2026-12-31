@@ -1,6 +1,7 @@
 package box.tink.hybrid.backend
 
 import java.io.IOException
+import java.net.InetAddress
 import okhttp3.Interceptor
 import okhttp3.Response
 
@@ -23,7 +24,7 @@ class RedirectPolicyInterceptor : Interceptor {
       request.newBuilder()
         .removeHeader(ORIGIN_HEADER)
         .apply {
-          if (!originHost.equals(url.host, ignoreCase = true)) {
+          if (!sameHost(originHost, url.host)) {
             removeHeader("Authorization")
             removeHeader("x-goog-api-key")
           }
@@ -34,6 +35,9 @@ class RedirectPolicyInterceptor : Interceptor {
 
   companion object {
     const val ORIGIN_HEADER = "X-Tink-Origin-Host"
+
+    internal fun sameHost(left: String, right: String): Boolean =
+      LanHostPolicy.normalizeHost(left).equals(LanHostPolicy.normalizeHost(right), ignoreCase = true)
   }
 }
 
@@ -41,15 +45,30 @@ object RedirectHopPolicy {
   const val LOCAL_REDIRECT =
     "Weiterleitung von einem öffentlichen Host auf localhost, Link-Local oder das LAN ist nicht erlaubt."
 
-  fun check(originHost: String, hopScheme: String, hopHost: String): String? {
-    val hopLan = LanHostPolicy.isLanHost(hopHost)
-    if (!hopScheme.equals("https", ignoreCase = true) && !hopLan) {
+  fun check(
+    originHost: String,
+    hopScheme: String,
+    hopHost: String,
+    resolve: (String) -> List<InetAddress> = LanHostPolicy::lookup,
+  ): String? {
+    val hopLocal = isLocalHop(hopHost, resolve)
+    if (!hopScheme.equals("https", ignoreCase = true) && !hopLocal) {
       return "Cleartext-HTTP ist nur für private LAN-Adressen, localhost oder .local erlaubt."
     }
-    if (!LanHostPolicy.isLanHost(originHost) && hopLan) {
+    if (!isLocalHop(originHost, resolve) && hopLocal) {
       return LOCAL_REDIRECT
     }
     return null
+  }
+
+  internal fun isLocalHop(
+    host: String,
+    resolve: (String) -> List<InetAddress> = LanHostPolicy::lookup,
+  ): Boolean {
+    if (LanHostPolicy.isLanHost(host)) return true
+    val normalized = LanHostPolicy.normalizeHost(host)
+    if (normalized.isEmpty() || LanHostPolicy.isIpLiteral(normalized)) return false
+    return resolve(normalized).any { LanHostPolicy.isLocalAddress(it) }
   }
 }
 

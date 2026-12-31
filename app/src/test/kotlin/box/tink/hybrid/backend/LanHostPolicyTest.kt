@@ -1,5 +1,6 @@
 package box.tink.hybrid.backend
 
+import java.net.InetAddress
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -46,6 +47,23 @@ class LanHostPolicyTest {
   fun rejectsEmptyHost() {
     val result = LanHostPolicy.resolve("  ")
     assertTrue(result is LanHostResult.Rejected)
+  }
+
+  @Test
+  fun treatsUnspecifiedTrailingDotAndLocalNamesAsLan() {
+    assertTrue(LanHostPolicy.isLanHost("0.0.0.0"))
+    assertTrue(LanHostPolicy.isLanHost("::"))
+    assertTrue(LanHostPolicy.isLanHost("[::]"))
+    assertTrue(LanHostPolicy.isLanHost("localhost."))
+    assertTrue(LanHostPolicy.isLanHost("printer.local."))
+    assertTrue(LanHostPolicy.isLanHost("127.0.0.1."))
+    assertTrue(LanHostPolicy.isLoopback("localhost."))
+    assertTrue(LanHostPolicy.isLoopback("0.0.0.0"))
+    assertTrue(LanHostPolicy.resolve("localhost.") is LanHostResult.Ok)
+    assertTrue(LanHostPolicy.resolve("nas.local.") is LanHostResult.Ok)
+    assertFalse(LanHostPolicy.isLanHost("1.1.1.1"))
+    assertTrue(LanHostPolicy.isLocalAddress(InetAddress.getByName("0.0.0.0")))
+    assertTrue(LanHostPolicy.isLocalAddress(InetAddress.getByName("::")))
   }
 
   @Test
