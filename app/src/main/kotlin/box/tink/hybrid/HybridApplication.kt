@@ -34,6 +34,8 @@ class HybridApplication : Application() {
     private set
   lateinit var ollamaBackend: OllamaLanBackend
     private set
+  lateinit var openAiBackend: OpenAiCompatBackend
+    private set
   lateinit var router: BackendRouter
     private set
   lateinit var mcpClient: McpClient
@@ -83,7 +85,7 @@ class HybridApplication : Application() {
         network = network,
         client = client,
       )
-    val openAi =
+    openAiBackend =
       OpenAiCompatBackend(
         baseUrl = { settingsStore.load().openAiBaseUrl },
         apiKey = { settingsStore.load().openAiApiKey },
@@ -98,7 +100,7 @@ class HybridApplication : Application() {
           BackendId.ON_DEVICE to liteRtBackend,
           BackendId.OLLAMA_LAN to ollamaBackend,
           BackendId.GEMINI to gemini,
-          BackendId.OPENAI_COMPAT to openAi,
+          BackendId.OPENAI_COMPAT to openAiBackend,
         ),
       )
   }

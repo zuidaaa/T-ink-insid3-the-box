@@ -1,0 +1,494 @@
+package box.tink.hybrid.mcp
+
+import box.tink.hybrid.backend.BackendId
+import box.tink.hybrid.backend.ChatEvent
+import box.tink.hybrid.backend.ChatMessage
+import box.tink.hybrid.backend.ChatRole
+import box.tink.hybrid.backend.LlmBackend
+import box.tink.hybrid.backend.ToolCall
+import box.tink.hybrid.backend.ToolCallingBackend
+import box.tink.hybrid.backend.ToolDefinition
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import kotlin.coroutines.CoroutineContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
+
+enum class ToolActivityStatus {
+  WAITING,
+  APPROVED,
+  RUNNING,
+  FAILED,
+  CANCELLED,
+  DECLINED,
+  DONE,
+}
+
+data class ToolActivity(
+  val id: String,
+  val serverName: String,
+  val toolName: String,
+  val argumentsJson: String,
+  val status: ToolActivityStatus,
+  val resultPreview: String? = null,
+)
+
+data class PendingToolApproval(
+  val activityId: String,
+  val serverName: String,
+  val toolName: String,
+  val argumentsJson: String,
+  val backendName: String,
+)
+
+data class ToolChatSnapshot(
+  val backendId: BackendId,
+  val mcp: McpSettings,
+  val pairingKey: String,
+)
+
+data class ToolChatTurnResult(
+  val finalAssistantText: String,
+  val memoryMessages: List<ChatMessage>,
+  val persistableMessages: List<ChatMessage>,
+  val error: String? = null,
+  val notice: String? = null,
+  val updatedMcp: McpSettings,
+  val timedOut: Boolean = false,
+)
+
+interface ToolChatCallbacks {
+  suspend fun onToken(text: String)
+
+  suspend fun onNotice(text: String)
+
+  suspend fun onActivity(activity: ToolActivity)
+
+  suspend fun onAssistantRoundStarted()
+
+  suspend fun awaitPairing(backendName: String): Boolean
+
+  suspend fun awaitApproval(pending: PendingToolApproval): Boolean
+}
+
+class ToolChatTimeoutException : Exception("Zeitüberschreitung bei der Tool-Verarbeitung.")
+
+class ToolChatRunner(
+  private val backend: LlmBackend,
+  private val mcpClient: McpClient,
+  private val maxToolCalls: Int = MAX_TOOL_CALLS,
+  private val timeoutMs: Long = ACTIVE_TIMEOUT_MS,
+  private val nowMs: () -> Long = { System.nanoTime() / 1_000_000L },
+  private val timeoutContext: CoroutineContext = Dispatchers.IO,
+) {
+  private val json = Json { ignoreUnknownKeys = true }
+  private val toolBackend =
+    backend as? ToolCallingBackend
+      ?: error("ToolChatRunner braucht ein ToolCallingBackend.")
+
+  suspend fun run(
+    history: List<ChatMessage>,
+    snapshot: ToolChatSnapshot,
+    callbacks: ToolChatCallbacks,
+  ): ToolChatTurnResult {
+    var mcp = snapshot.mcp
+    val memory = history.toMutableList()
+    val persistable = history.filter { it.role == ChatRole.USER || it.role == ChatRole.ASSISTANT || it.role == ChatRole.SYSTEM }
+    var remainingMs = timeoutMs
+    var notice: String? = null
+    var lastAssistantText = ""
+
+    suspend fun <T> timed(block: suspend () -> T): T {
+      if (remainingMs <= 0L) throw ToolChatTimeoutException()
+      val started = nowMs()
+      return try {
+        withContext(timeoutContext) {
+          withTimeout(remainingMs) { block() }
+        }
+      } catch (e: TimeoutCancellationException) {
+        throw ToolChatTimeoutException()
+      } finally {
+        remainingMs -= (nowMs() - started).coerceAtLeast(0L)
+      }
+    }
+
+    try {
+      val prepared = timed { refreshEligibleTools(mcp) }
+      mcp = prepared.settings
+      if (prepared.invalidated.isNotEmpty()) {
+        notice =
+          "Zuvor freigegebene Tools wurden deaktiviert, weil sich Name, Beschreibung, Schema oder Annotationen geändert haben: ${prepared.invalidated.joinToString()}."
+        callbacks.onNotice(notice)
+      }
+      if (prepared.tools.isEmpty()) {
+        val plain = plainTurn(history, snapshot, mcp, callbacks)
+        return plain.copy(notice = notice ?: plain.notice, updatedMcp = mcp)
+      }
+
+      if (!mcp.llmPairings.contains(snapshot.pairingKey)) {
+        val paired = callbacks.awaitPairing(snapshot.backendId.displayName)
+        currentCoroutineContext().ensureActive()
+        if (!paired) {
+          return plainTurn(history, snapshot, mcp, callbacks)
+        }
+        mcp = mcp.copy(llmPairings = (mcp.llmPairings + snapshot.pairingKey).distinct())
+      }
+
+      var toolsEnabledForRound = true
+      var attempted = 0
+      var rounds = 0
+      while (true) {
+        currentCoroutineContext().ensureActive()
+        rounds += 1
+        if (rounds > maxToolCalls + 2) {
+          return ToolChatTurnResult(
+            finalAssistantText = lastAssistantText,
+            memoryMessages = memory,
+            persistableMessages = persistable + assistantMessage(lastAssistantText),
+            error = "Tool-Schleife wurde beendet.",
+            notice = notice,
+            updatedMcp = mcp,
+          )
+        }
+        callbacks.onAssistantRoundStarted()
+        val assembled = StringBuilder()
+        var toolCalls: List<ToolCall>? = null
+        var finishReason: String? = null
+        var streamError: String? = null
+        timed {
+          val flow =
+            if (toolsEnabledForRound) {
+              toolBackend.streamChatWithTools(memory, prepared.tools)
+            } else {
+              toolBackend.streamChatWithTools(memory, emptyList())
+            }
+          flow.collect { event ->
+            when (event) {
+              is ChatEvent.Token -> {
+                assembled.append(event.text)
+                callbacks.onToken(event.text)
+              }
+              is ChatEvent.Notice -> callbacks.onNotice(event.text)
+              is ChatEvent.ToolCalls -> {
+                toolCalls = event.calls
+                finishReason = event.finishReason
+              }
+              is ChatEvent.Completed -> finishReason = event.finishReason
+              is ChatEvent.Error -> streamError = event.message
+            }
+          }
+        }
+        if (streamError != null) {
+          return ToolChatTurnResult(
+            finalAssistantText = assembled.toString().ifBlank { lastAssistantText },
+            memoryMessages = memory,
+            persistableMessages =
+              persistable + assistantMessage(assembled.toString().ifBlank { lastAssistantText }),
+            error = streamError,
+            notice = notice,
+            updatedMcp = mcp,
+          )
+        }
+        val calls = toolCalls
+        if (calls.isNullOrEmpty()) {
+          lastAssistantText = assembled.toString()
+          memory += ChatMessage(ChatRole.ASSISTANT, lastAssistantText)
+          return ToolChatTurnResult(
+            finalAssistantText = lastAssistantText,
+            memoryMessages = memory,
+            persistableMessages = persistable + assistantMessage(lastAssistantText),
+            notice = notice,
+            updatedMcp = mcp,
+          )
+        }
+        if (!toolsEnabledForRound) {
+          return ToolChatTurnResult(
+            finalAssistantText = assembled.toString(),
+            memoryMessages = memory,
+            persistableMessages = persistable + assistantMessage(assembled.toString()),
+            error = "Das Modell hat nach dem Tool-Limit erneut Tools angefordert.",
+            notice = notice,
+            updatedMcp = mcp,
+          )
+        }
+        if (finishReason == "length") {
+          return ToolChatTurnResult(
+            finalAssistantText = assembled.toString(),
+            memoryMessages = memory,
+            persistableMessages = persistable + assistantMessage(assembled.toString()),
+            error = "Tool-Aufruf wurde abgeschnitten (finish_reason: length).",
+            notice = notice,
+            updatedMcp = mcp,
+          )
+        }
+        lastAssistantText = assembled.toString()
+        memory +=
+          ChatMessage(
+            role = ChatRole.ASSISTANT,
+            content = assembled.toString(),
+            toolCalls = calls,
+          )
+        for (call in calls) {
+          currentCoroutineContext().ensureActive()
+          attempted += 1
+          val resolved = prepared.byName[call.name]
+          val activityId = call.id.ifBlank { "call-$attempted" }
+          val argumentsJson = call.arguments.ifBlank { "{}" }
+          if (attempted > maxToolCalls) {
+            callbacks.onActivity(
+              ToolActivity(
+                id = activityId,
+                serverName = resolved?.server?.displayName ?: "MCP-Server",
+                toolName = call.name,
+                argumentsJson = argumentsJson,
+                status = ToolActivityStatus.FAILED,
+                resultPreview = "Maximal $maxToolCalls Tool-Aufrufe pro Antwort.",
+              ),
+            )
+            memory +=
+              toolResultMessage(
+                call,
+                "Maximal $maxToolCalls Tool-Aufrufe pro Antwort.",
+              )
+            continue
+          }
+          if (resolved == null) {
+            val text = "Unbekanntes oder nicht freigegebenes Tool: ${call.name}."
+            callbacks.onActivity(
+              ToolActivity(activityId, "MCP-Server", call.name, argumentsJson, ToolActivityStatus.FAILED, text),
+            )
+            memory += toolResultMessage(call, text)
+            continue
+          }
+          val parsedArgs = parseArguments(argumentsJson)
+          if (parsedArgs == null) {
+            val text = "Ungültige Tool-Argumente: kein JSON-Objekt."
+            callbacks.onActivity(
+              ToolActivity(
+                activityId,
+                resolved.server.displayName.ifBlank { "MCP-Server" },
+                call.name,
+                argumentsJson,
+                ToolActivityStatus.FAILED,
+                text,
+              ),
+            )
+            memory += toolResultMessage(call, text)
+            continue
+          }
+          callbacks.onActivity(
+            ToolActivity(
+              activityId,
+              resolved.server.displayName.ifBlank { "MCP-Server" },
+              call.name,
+              argumentsJson,
+              ToolActivityStatus.WAITING,
+            ),
+          )
+          val approved =
+            callbacks.awaitApproval(
+              PendingToolApproval(
+                activityId = activityId,
+                serverName = resolved.server.displayName.ifBlank { "MCP-Server" },
+                toolName = call.name,
+                argumentsJson = argumentsJson,
+                backendName = snapshot.backendId.displayName,
+              ),
+            )
+          currentCoroutineContext().ensureActive()
+          if (!approved) {
+            val text = "Tool-Aufruf wurde abgelehnt."
+            callbacks.onActivity(
+              ToolActivity(
+                activityId,
+                resolved.server.displayName.ifBlank { "MCP-Server" },
+                call.name,
+                argumentsJson,
+                ToolActivityStatus.DECLINED,
+                text,
+              ),
+            )
+            memory += toolResultMessage(call, text)
+            continue
+          }
+          callbacks.onActivity(
+            ToolActivity(
+              activityId,
+              resolved.server.displayName.ifBlank { "MCP-Server" },
+              call.name,
+              argumentsJson,
+              ToolActivityStatus.APPROVED,
+            ),
+          )
+          callbacks.onActivity(
+            ToolActivity(
+              activityId,
+              resolved.server.displayName.ifBlank { "MCP-Server" },
+              call.name,
+              argumentsJson,
+              ToolActivityStatus.RUNNING,
+            ),
+          )
+          val outcome =
+            try {
+              timed {
+                val raw = mcpClient.callTool(resolved.server, call.name, parsedArgs)
+                McpToolResultFormatter.format(raw)
+              }
+            } catch (e: CancellationException) {
+              callbacks.onActivity(
+                ToolActivity(
+                  activityId,
+                  resolved.server.displayName.ifBlank { "MCP-Server" },
+                  call.name,
+                  argumentsJson,
+                  ToolActivityStatus.CANCELLED,
+                ),
+              )
+              throw e
+            } catch (e: ToolChatTimeoutException) {
+              throw e
+            } catch (e: Exception) {
+              FormattedMcpToolResult(e.message ?: "Tool-Aufruf fehlgeschlagen.", isError = true)
+            }
+          val preview = outcome.text.take(240)
+          callbacks.onActivity(
+            ToolActivity(
+              activityId,
+              resolved.server.displayName.ifBlank { "MCP-Server" },
+              call.name,
+              argumentsJson,
+              if (outcome.isError) ToolActivityStatus.FAILED else ToolActivityStatus.DONE,
+              preview,
+            ),
+          )
+          memory += toolResultMessage(call, outcome.text)
+        }
+        if (attempted >= maxToolCalls) {
+          toolsEnabledForRound = false
+        }
+      }
+    } catch (e: ToolChatTimeoutException) {
+      return ToolChatTurnResult(
+        finalAssistantText = lastAssistantText,
+        memoryMessages = memory,
+        persistableMessages = persistable + assistantMessage(lastAssistantText),
+        error = e.message,
+        notice = notice,
+        updatedMcp = mcp,
+        timedOut = true,
+      )
+    }
+  }
+
+  private suspend fun plainTurn(
+    history: List<ChatMessage>,
+    snapshot: ToolChatSnapshot,
+    mcp: McpSettings,
+    callbacks: ToolChatCallbacks,
+  ): ToolChatTurnResult {
+    callbacks.onAssistantRoundStarted()
+    val assembled = StringBuilder()
+    var error: String? = null
+    backend.streamChat(history).collect { event ->
+      when (event) {
+        is ChatEvent.Token -> {
+          assembled.append(event.text)
+          callbacks.onToken(event.text)
+        }
+        is ChatEvent.Notice -> callbacks.onNotice(event.text)
+        is ChatEvent.Completed -> Unit
+        is ChatEvent.Error -> error = event.message
+        is ChatEvent.ToolCalls ->
+          error = "Backend ${snapshot.backendId.displayName} hat unerwartete Tool-Aufrufe geliefert."
+      }
+    }
+    val text = assembled.toString()
+    val persistable =
+      history.filter { it.role != ChatRole.TOOL } + assistantMessage(text)
+    return ToolChatTurnResult(
+      finalAssistantText = text,
+      memoryMessages = history + assistantMessage(text),
+      persistableMessages = persistable,
+      error = error,
+      updatedMcp = mcp,
+    )
+  }
+
+  private suspend fun refreshEligibleTools(mcp: McpSettings): PreparedTools {
+    val servers =
+      mcp.servers.filter { server ->
+        server.enabled && server.consentGranted && server.url.isNotBlank() && server.approvedTools.isNotEmpty()
+      }
+    val definitions = mutableListOf<ToolDefinition>()
+    val byName = linkedMapOf<String, BoundTool>()
+    val invalidated = mutableListOf<String>()
+    val updatedServers = mcp.servers.toMutableList()
+    servers.forEach { server ->
+      val discovery = mcpClient.discoverTools(server)
+      val kept =
+        discovery.tools.filter { it.approved }.map { ApprovedMcpTool(it.tool.name, it.fingerprint) }
+      invalidated += discovery.invalidatedNames
+      val index = updatedServers.indexOfFirst { it.id == server.id }
+      val refreshed = server.copy(approvedTools = kept)
+      if (index >= 0) updatedServers[index] = refreshed
+      discovery.tools.filter { it.approved && it.eligible }.forEach { view ->
+        if (byName.containsKey(view.tool.name)) return@forEach
+        byName[view.tool.name] = BoundTool(refreshed, view.tool)
+        definitions +=
+          ToolDefinition(
+            name = view.tool.name,
+            description = view.tool.description,
+            parameters = view.tool.inputSchema,
+          )
+      }
+    }
+    return PreparedTools(
+      settings = mcp.copy(servers = updatedServers),
+      tools = definitions,
+      byName = byName,
+      invalidated = invalidated.distinct(),
+    )
+  }
+
+  private fun parseArguments(raw: String): JsonObject? =
+    try {
+      json.parseToJsonElement(raw.ifBlank { "{}" }).jsonObject
+    } catch (_: Exception) {
+      null
+    }
+
+  private fun assistantMessage(text: String) = ChatMessage(ChatRole.ASSISTANT, text)
+
+  private fun toolResultMessage(call: ToolCall, content: String) =
+    ChatMessage(
+      role = ChatRole.TOOL,
+      content = content,
+      toolCallId = call.id,
+      name = call.name,
+    )
+
+  private data class BoundTool(
+    val server: McpServerConfig,
+    val tool: McpTool,
+  )
+
+  private data class PreparedTools(
+    val settings: McpSettings,
+    val tools: List<ToolDefinition>,
+    val byName: Map<String, BoundTool>,
+    val invalidated: List<String>,
+  )
+
+  companion object {
+    const val MAX_TOOL_CALLS = 4
+    const val ACTIVE_TIMEOUT_MS = 60_000L
+  }
+}

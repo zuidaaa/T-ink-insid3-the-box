@@ -14,6 +14,7 @@ class ChatHistoryTest {
     assertFalse(ChatHistory.includeInRequest(ChatRole.ASSISTANT, "(abgebrochen)"))
     assertTrue(ChatHistory.includeInRequest(ChatRole.ASSISTANT, "Fehler: das ist eine echte Antwort"))
     assertTrue(ChatHistory.includeInRequest(ChatRole.USER, "Hallo"))
+    assertFalse(ChatHistory.includeInRequest(ChatRole.TOOL, "tool-result"))
   }
 
   @Test

@@ -35,6 +35,10 @@ class OllamaLanBackend(
       emit(it)
       return@flow
     }
+    if (messages.any { it.role == ChatRole.TOOL || it.toolCalls.isNotEmpty() }) {
+      emit(ChatEvent.Error("Ollama-LAN unterstützt keine Tool-Nachrichten."))
+      return@flow
+    }
     val payload =
       buildJsonObject {
         put("model", JsonPrimitive(modelName))
@@ -52,6 +56,7 @@ class OllamaLanBackend(
                         ChatRole.USER -> "user"
                         ChatRole.ASSISTANT -> "assistant"
                         ChatRole.SYSTEM -> "system"
+                        ChatRole.TOOL -> "tool"
                       },
                     ),
                   )

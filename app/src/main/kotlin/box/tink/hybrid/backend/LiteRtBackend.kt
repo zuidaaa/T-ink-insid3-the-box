@@ -40,6 +40,10 @@ class LiteRtBackend(
           emit(it)
           return@flow
         }
+        if (messages.any { it.role == ChatRole.TOOL || it.toolCalls.isNotEmpty() }) {
+          emit(ChatEvent.Error("On-Device unterstützt keine Tool-Nachrichten."))
+          return@flow
+        }
         val lastUser = messages.lastOrNull { it.role == ChatRole.USER }
         if (lastUser == null || lastUser.content.isBlank()) {
           emit(ChatEvent.Error("Keine Nutzernachricht zum Senden."))
@@ -62,7 +66,7 @@ class LiteRtBackend(
                 when (msg.role) {
                   ChatRole.USER -> Message.user(msg.content)
                   ChatRole.ASSISTANT -> Message.model(msg.content)
-                  ChatRole.SYSTEM -> null
+                  ChatRole.SYSTEM, ChatRole.TOOL -> null
                 }
               }
             val system =

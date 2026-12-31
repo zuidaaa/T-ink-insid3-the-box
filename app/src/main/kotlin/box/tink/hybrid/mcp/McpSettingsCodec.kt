@@ -27,6 +27,12 @@ object McpSettingsCodec {
             }
           },
         )
+        put(
+          "llmPairings",
+          buildJsonArray {
+            settings.llmPairings.forEach { add(JsonPrimitive(it)) }
+          },
+        )
       }
       .toString()
 
@@ -42,11 +48,19 @@ object McpSettingsCodec {
       (root["servers"] as? JsonArray)?.mapNotNull { element ->
         (element as? JsonObject)?.let { decodeServer(it) }
       } ?: emptyList()
+    val pairings =
+      (root["llmPairings"] as? JsonArray)?.mapNotNull { element ->
+        (element as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+      } ?: emptyList()
     return McpSettings(
       toolsEnabled = root["toolsEnabled"]?.jsonPrimitive?.booleanOrNull == true,
       servers = servers,
+      llmPairings = pairings,
     )
   }
+
+  fun pairingKey(backend: String, baseUrl: String, model: String): String =
+    "$backend|${baseUrl.trim()}|${model.trim()}"
 
   fun upsertServer(settings: McpSettings, incoming: McpServerConfig): McpSettings {
     val previous = settings.servers.find { it.id == incoming.id }

@@ -57,6 +57,31 @@ class BackendRouterTest {
   }
 
   @Test
+  fun toolCallingDoesNotFallBackToAnotherBackend() = runTest {
+    val openai = RecordingToolBackend("openai")
+    val gemini = RecordingBackend("gemini")
+    val router =
+      BackendRouter(
+        mapOf(
+          BackendId.OPENAI_COMPAT to openai,
+          BackendId.GEMINI to gemini,
+        ),
+      )
+
+    val events =
+      router.streamChatWithTools(BackendId.OPENAI_COMPAT, listOf(user("hi")), emptyList()).toList()
+    assertEquals(listOf(ChatEvent.Token("openai"), ChatEvent.Completed("stop")), events)
+    assertEquals(1, openai.toolCalls)
+    assertEquals(0, gemini.calls)
+
+    val rejected =
+      router.streamChatWithTools(BackendId.GEMINI, listOf(user("hi")), emptyList()).toList()
+    assertTrue(rejected.single() is ChatEvent.Error)
+    assertEquals(0, gemini.calls)
+    assertEquals(1, openai.toolCalls)
+  }
+
+  @Test
   fun doesNotFallBackWhenLanFails() = runTest {
     val ollama = FailingBackend("Ollama-Host fehlt")
     val gemini = RecordingBackend("gemini")
@@ -81,6 +106,26 @@ class BackendRouterTest {
 
     override fun streamChat(messages: List<ChatMessage>): Flow<ChatEvent> = flow {
       calls += 1
+      emit(ChatEvent.Token(token))
+      emit(ChatEvent.Completed("stop"))
+    }
+  }
+
+  private class RecordingToolBackend(private val token: String) : LlmBackend, ToolCallingBackend {
+    var calls = 0
+    var toolCalls = 0
+
+    override fun streamChat(messages: List<ChatMessage>): Flow<ChatEvent> = flow {
+      calls += 1
+      emit(ChatEvent.Token(token))
+      emit(ChatEvent.Completed("stop"))
+    }
+
+    override fun streamChatWithTools(
+      messages: List<ChatMessage>,
+      tools: List<ToolDefinition>,
+    ): Flow<ChatEvent> = flow {
+      toolCalls += 1
       emit(ChatEvent.Token(token))
       emit(ChatEvent.Completed("stop"))
     }

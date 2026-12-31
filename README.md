@@ -11,7 +11,7 @@ Lizenz: AGPL-3.0. Siehe [LICENSE](LICENSE).
 - On-Device: `.litertlm`-Modell importieren oder per HTTPS laden, mit Fortschritt und Löschen. GPU zuerst, CPU-Fallback im selben Backend, sichtbar in der UI.
 - Ollama im LAN: Host prüfen, Modellliste über `/api/tags`, Chat über `/api/chat`.
 - Gemini mit Modell `gemini-3.8-flash`. OpenAI-kompatibler Endpoint mit Base-URL, Key und Modellname.
-- Optionale Remote-MCP-Server: URL speichern ohne Netzaufruf, nach Zustimmung Tools laden, nur-lesen-Tools per Allowlist freigeben. Der Chat ruft Tools in dieser Version noch nicht auf.
+- Optionale Remote-MCP-Server: URL speichern ohne Netzaufruf, nach Zustimmung Tools laden, nur-lesen-Tools per Allowlist freigeben. Mit OpenAI-kompatibel kann der Chat freigegebene Tools vorschlagen; jeder Aufruf braucht eine Bestätigung.
 - Schlüssel nur in EncryptedSharedPreferences. Verlauf nur lokal in Room.
 - Deutsche UI, englische Fachbegriffe bleiben.
 
@@ -59,7 +59,7 @@ Ohne Kabel: APK auf das Gerät kopieren und über den Dateimanager installieren 
 2. **Ollama-LAN:** Host eintragen (Standardport 11434), Host prüfen, Modell wählen. Cleartext-HTTP nur für private Adressen, localhost oder `.local`. Öffentliche Hosts brauchen HTTPS.
 3. **Gemini:** API-Key eintragen. Der Key wird als Header `x-goog-api-key` gesendet.
 4. **OpenAI-kompatibel:** Base-URL, Key und Modellname eintragen.
-5. **MCP (optional):** Server-URL speichern, danach „Server prüfen / Tools laden“. Vor der ersten Verbindung erscheint eine Zustimmung. Öffentliche Hosts brauchen HTTPS. Cleartext-HTTP nur im LAN, mit Warnung.
+5. **MCP (optional):** Server-URL speichern, danach „Server prüfen / Tools laden“. Vor der ersten Verbindung erscheint eine Zustimmung. Öffentliche Hosts brauchen HTTPS. Cleartext-HTTP nur im LAN, mit Warnung. Tool-Aufrufe im Chat gibt es nur mit Backend OpenAI-kompatibel, nach einmaliger Pairing-Bestätigung und vor jedem Aufruf.
 
 Fehlt Netz, Key, Modell oder LAN-Host, erscheint die Fehlermeldung. Die App wechselt nicht selbst auf Gemini oder den OpenAI-Endpoint. Ollama und ein OpenAI-kompatibler Server im LAN brauchen kein Internet. Cleartext und Weiterleitungen werden auf jedem Hop erneut geprüft. Ein öffentlicher HTTPS-Host darf nicht auf localhost oder das LAN umleiten.
 
@@ -77,4 +77,4 @@ Auf dem Gerät:
 
 ## Nicht enthalten
 
-Bilder, Audio, Tool-Calling im Chat, Play-Store-Release, Firebase, llama.cpp, automatisches Routing nach Prompt-Länge. MCP-Tools können geladen und freigegeben werden, werden aber noch nicht vom Modell aufgerufen.
+Bilder, Audio, Tool-Calling für Gemini, Ollama und On-Device, Play-Store-Release, Firebase, llama.cpp, automatisches Routing nach Prompt-Länge. MCP-Tool-Aufrufe im Chat gelten nur für das Backend OpenAI-kompatibel.

@@ -7,8 +7,13 @@ import box.tink.hybrid.backend.ResolvedMcpEndpoint
 import box.tink.hybrid.backend.SseParser
 import box.tink.hybrid.backend.redactSecrets
 import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -26,6 +31,7 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -46,6 +52,17 @@ class McpClient(
   private val mutex = Mutex()
   private val sessions = mutableMapOf<String, Session>()
   private val discoveredByServer = mutableMapOf<String, List<McpTool>>()
+  private val inFlight = ConcurrentHashMap.newKeySet<Call>()
+
+  fun cancelInFlight() {
+    inFlight.forEach { call ->
+      try {
+        call.cancel()
+      } catch (_: Exception) {
+        // Best-effort abort; the coroutine still observes cancellation.
+      }
+    }
+  }
 
   suspend fun discoverTools(server: McpServerConfig): McpDiscoveryResult =
     withContext(Dispatchers.IO) {
@@ -111,7 +128,7 @@ class McpClient(
     return endpoint
   }
 
-  private fun ensureReady(server: McpServerConfig, endpoint: ResolvedMcpEndpoint) {
+  private suspend fun ensureReady(server: McpServerConfig, endpoint: ResolvedMcpEndpoint) {
     val session = sessions.getOrPut(sessionKey(server, endpoint)) { Session() }
     if (session.initialized) return
     initialize(server, endpoint, session)
@@ -120,7 +137,7 @@ class McpClient(
   private fun sessionKey(server: McpServerConfig, endpoint: ResolvedMcpEndpoint): String =
     "${server.id}|${endpoint.url}"
 
-  private fun initialize(server: McpServerConfig, endpoint: ResolvedMcpEndpoint, session: Session) {
+  private suspend fun initialize(server: McpServerConfig, endpoint: ResolvedMcpEndpoint, session: Session) {
     session.sessionId = null
     session.protocolVersion = null
     session.initialized = false
@@ -146,7 +163,7 @@ class McpClient(
     session.initialized = true
   }
 
-  private fun listAllTools(server: McpServerConfig, endpoint: ResolvedMcpEndpoint): List<McpTool> {
+  private suspend fun listAllTools(server: McpServerConfig, endpoint: ResolvedMcpEndpoint): List<McpTool> {
     val tools = mutableListOf<McpTool>()
     var cursor: String? = null
     var pages = 0
@@ -172,7 +189,7 @@ class McpClient(
     return tools
   }
 
-  private fun notify(
+  private suspend fun notify(
     server: McpServerConfig,
     endpoint: ResolvedMcpEndpoint,
     method: String,
@@ -181,7 +198,7 @@ class McpClient(
     request(server, endpoint, method, params = null, notification = true, sessionOverride = session)
   }
 
-  private fun request(
+  private suspend fun request(
     server: McpServerConfig,
     endpoint: ResolvedMcpEndpoint,
     method: String,
@@ -217,8 +234,15 @@ class McpClient(
       session.protocolVersion?.let { builder.header(HEADER_PROTOCOL, it) }
     }
     val secrets = McpSettingsCodec.secretsOf(server)
+    val call = httpClient(endpoint).newCall(builder.build())
+    inFlight.add(call)
+    val cancelHandle =
+      currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+        if (cause != null) call.cancel()
+      }
     try {
-      httpClient(endpoint).newCall(builder.build()).execute().use { response ->
+      currentCoroutineContext().ensureActive()
+      call.execute().use { response ->
         captureSession(session, response)
         if (response.code == 401) {
           throw McpException(redactSecrets("MCP-Server verlangt Authentifizierung (HTTP 401).", secrets))
@@ -252,12 +276,21 @@ class McpClient(
           }
         return unwrapResult(message, id!!, secrets)
       }
+    } catch (e: CancellationException) {
+      throw e
     } catch (e: SessionExpiredException) {
       throw e
     } catch (e: McpException) {
       throw e
     } catch (e: Exception) {
+      currentCoroutineContext().ensureActive()
+      if (call.isCanceled()) {
+        throw CancellationException("MCP-Anfrage abgebrochen.")
+      }
       throw McpException(redactSecrets(e.message ?: "MCP-Anfrage fehlgeschlagen.", secrets))
+    } finally {
+      cancelHandle?.dispose()
+      inFlight.remove(call)
     }
   }
 

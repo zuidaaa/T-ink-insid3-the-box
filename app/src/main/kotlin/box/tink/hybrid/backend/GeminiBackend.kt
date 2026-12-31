@@ -25,6 +25,10 @@ class GeminiBackend(
       emit(it)
       return@flow
     }
+    if (messages.any { it.role == ChatRole.TOOL || it.toolCalls.isNotEmpty() }) {
+      emit(ChatEvent.Error("Gemini unterstützt in dieser Version keine MCP-Tools."))
+      return@flow
+    }
     val url =
       "https://generativelanguage.googleapis.com/v1beta/models/$modelId:streamGenerateContent?alt=sse"
     val body = geminiBody(messages).toString().toRequestBody(JSON)
@@ -66,7 +70,12 @@ class GeminiBackend(
               buildJsonObject {
                 put(
                   "role",
-                  JsonPrimitive(if (message.role == ChatRole.ASSISTANT) "model" else "user"),
+                  JsonPrimitive(
+                    when (message.role) {
+                      ChatRole.ASSISTANT -> "model"
+                      ChatRole.USER, ChatRole.SYSTEM, ChatRole.TOOL -> "user"
+                    },
+                  ),
                 )
                 put(
                   "parts",
