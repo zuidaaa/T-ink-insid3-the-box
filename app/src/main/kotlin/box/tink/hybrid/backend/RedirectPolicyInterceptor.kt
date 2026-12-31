@@ -2,9 +2,6 @@ package box.tink.hybrid.backend
 
 import java.io.IOException
 import java.net.InetAddress
-import java.util.Collections
-import java.util.IdentityHashMap
-import okhttp3.Call
 import okhttp3.Interceptor
 import okhttp3.Response
 
@@ -15,39 +12,29 @@ import okhttp3.Response
  *
  * The origin host travels in a request header that this interceptor removes
  * before the request leaves the device. Redirected requests keep the header
- * because OkHttp copies headers onto the next hop. The first hop is tracked per
- * [Call] so a copied header cannot mark a later hop as the user-entered origin.
+ * because OkHttp copies headers onto the next hop. The first hop is counted for
+ * the current call so a retry or copied header cannot mark a later hop as the
+ * user-entered origin.
  */
 class RedirectPolicyInterceptor : Interceptor {
-  private val startedCalls = Collections.synchronizedSet(Collections.newSetFromMap(IdentityHashMap<Call, Boolean>()))
-
   override fun intercept(chain: Interceptor.Chain): Response {
     val request = chain.request()
     val url = request.url
     val originHost = request.header(ORIGIN_HEADER) ?: url.host
-    val firstHop = startedCalls.add(chain.call())
-    try {
-      RedirectHopPolicy.check(originHost, url.scheme, url.host, firstHop = firstHop)
-        ?.let { throw IOException(it) }
-      val outbound =
-        request.newBuilder()
-          .removeHeader(ORIGIN_HEADER)
-          .apply {
-            if (!sameHost(originHost, url.host)) {
-              removeHeader("Authorization")
-              removeHeader("x-goog-api-key")
-            }
+    val firstHop = RedirectHopTracker.consumeFirstHop()
+    RedirectHopPolicy.check(originHost, url.scheme, url.host, firstHop = firstHop)
+      ?.let { throw IOException(it) }
+    val outbound =
+      request.newBuilder()
+        .removeHeader(ORIGIN_HEADER)
+        .apply {
+          if (!sameHost(originHost, url.host)) {
+            removeHeader("Authorization")
+            removeHeader("x-goog-api-key")
           }
-          .build()
-      val response = chain.proceed(outbound)
-      if (!response.isRedirect) {
-        startedCalls.remove(chain.call())
-      }
-      return response
-    } catch (error: Exception) {
-      startedCalls.remove(chain.call())
-      throw error
-    }
+        }
+        .build()
+    return chain.proceed(outbound)
   }
 
   companion object {
@@ -105,6 +92,28 @@ object RedirectHopPolicy {
     LanHostPolicy.normalizeHost(left).equals(LanHostPolicy.normalizeHost(right), ignoreCase = true)
 }
 
+/**
+ * Counts network hops for one OkHttp call. [OriginHostInterceptor] opens the
+ * counter before redirects and retries, and closes it when the call finishes.
+ */
+internal object RedirectHopTracker {
+  private val hops = ThreadLocal<Int>()
+
+  fun begin() {
+    hops.set(0)
+  }
+
+  fun end() {
+    hops.remove()
+  }
+
+  fun consumeFirstHop(): Boolean {
+    val current = hops.get() ?: 0
+    hops.set(current + 1)
+    return current == 0
+  }
+}
+
 /** Records the first host so [RedirectPolicyInterceptor] can strip keys after a cross-host redirect. */
 class OriginHostInterceptor : Interceptor {
   override fun intercept(chain: Interceptor.Chain): Response {
@@ -117,6 +126,11 @@ class OriginHostInterceptor : Interceptor {
       } else {
         request
       }
-    return chain.proceed(tagged)
+    RedirectHopTracker.begin()
+    try {
+      return chain.proceed(tagged)
+    } finally {
+      RedirectHopTracker.end()
+    }
   }
 }

@@ -137,6 +137,35 @@ class StreamAndRedirectTest {
   }
 
   @Test
+  fun unfollowedRedirectDoesNotAffectTheNextCall() {
+    val server = MockWebServer()
+    server.start()
+    server.enqueue(
+      MockResponse()
+        .setResponseCode(302)
+        .addHeader("Location", server.url("/next").toString()),
+    )
+    server.enqueue(MockResponse().setBody("ok"))
+    try {
+      val client =
+        OkHttpClient.Builder()
+          .followRedirects(false)
+          .followSslRedirects(false)
+          .addInterceptor(OriginHostInterceptor())
+          .addNetworkInterceptor(RedirectPolicyInterceptor())
+          .build()
+      client.newCall(Request.Builder().url(server.url("/chat")).get().build()).execute().use { response ->
+        assertEquals(302, response.code)
+      }
+      client.newCall(Request.Builder().url(server.url("/again")).get().build()).execute().use { response ->
+        assertEquals(200, response.code)
+      }
+    } finally {
+      server.shutdown()
+    }
+  }
+
+  @Test
   fun localOpenAiWorksWithoutInternet() = runTest {
     val server = MockWebServer()
     server.enqueue(
