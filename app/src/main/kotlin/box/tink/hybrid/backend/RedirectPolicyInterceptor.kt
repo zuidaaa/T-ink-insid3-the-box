@@ -51,11 +51,16 @@ object RedirectHopPolicy {
     hopHost: String,
     resolve: (String) -> List<InetAddress> = LanHostPolicy::lookup,
   ): String? {
-    val hopLocal = isLocalHop(hopHost, resolve)
-    if (!hopScheme.equals("https", ignoreCase = true) && !hopLocal) {
+    // Cleartext stays limited to literal LAN hosts. A hostname that merely
+    // resolves privately must not authorize HTTP, including on a later hop
+    // whose connect-time DNS can differ from this check.
+    val hopLiteralLan = LanHostPolicy.isLanHost(hopHost)
+    if (!hopScheme.equals("https", ignoreCase = true) && !hopLiteralLan) {
       return "Cleartext-HTTP ist nur für private LAN-Adressen, localhost oder .local erlaubt."
     }
-    if (!isLocalHop(originHost, resolve) && hopLocal) {
+    // Origin stays classified by the literal first host. Re-resolving it on a
+    // later hop would let a public name turn local after DNS changes.
+    if (!LanHostPolicy.isLanHost(originHost) && isLocalHop(hopHost, resolve)) {
       return LOCAL_REDIRECT
     }
     return null
