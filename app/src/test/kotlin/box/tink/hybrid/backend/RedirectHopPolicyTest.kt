@@ -78,4 +78,56 @@ class RedirectHopPolicyTest {
       RedirectHopPolicy.check("huggingface.co", "http", "cdn.example.com", publicOnly),
     )
   }
+
+  @Test
+  fun publicOriginStaysPublicWhenItsDnsLaterReturnsLocalAddresses() {
+    var originLookups = 0
+    val flippingOrigin: (String) -> List<InetAddress> = { host ->
+      if (host == "attacker.example") {
+        originLookups += 1
+        if (originLookups > 1) {
+          listOf(InetAddress.getByName("127.0.0.1"))
+        } else {
+          publicOnly(host)
+        }
+      } else {
+        publicOnly(host)
+      }
+    }
+    assertNull(RedirectHopPolicy.check("attacker.example", "https", "attacker.example", flippingOrigin))
+    assertEquals(
+      RedirectHopPolicy.LOCAL_REDIRECT,
+      RedirectHopPolicy.check("attacker.example", "http", "127.0.0.1", flippingOrigin),
+    )
+  }
+
+  @Test
+  fun mixedPublicAndPrivateOriginRecordsDoNotAuthorizeLocalRedirects() {
+    val mixedOrigin: (String) -> List<InetAddress> = { host ->
+      if (host == "mixed.example") {
+        listOf(InetAddress.getByName("1.1.1.1"), InetAddress.getByName("192.168.1.10"))
+      } else {
+        publicOnly(host)
+      }
+    }
+    assertEquals(
+      RedirectHopPolicy.LOCAL_REDIRECT,
+      RedirectHopPolicy.check("mixed.example", "https", "192.168.1.10", mixedOrigin),
+    )
+  }
+
+  @Test
+  fun cleartextHostnameIsRejectedEvenIfDnsReturnsAPrivateAddress() {
+    val resolvesToLan: (String) -> List<InetAddress> = { host ->
+      if (host == "nas.example") {
+        listOf(InetAddress.getByName("10.0.0.8"))
+      } else {
+        publicOnly(host)
+      }
+    }
+    assertEquals(
+      "Cleartext-HTTP ist nur für private LAN-Adressen, localhost oder .local erlaubt.",
+      RedirectHopPolicy.check("192.168.1.10", "http", "nas.example", resolvesToLan),
+    )
+  }
 }
