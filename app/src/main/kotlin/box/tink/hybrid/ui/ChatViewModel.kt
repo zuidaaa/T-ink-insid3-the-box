@@ -1,0 +1,298 @@
+package box.tink.hybrid.ui
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import box.tink.hybrid.HybridApplication
+import box.tink.hybrid.backend.BackendId
+import box.tink.hybrid.backend.ChatEvent
+import box.tink.hybrid.backend.ChatMessage
+import box.tink.hybrid.backend.ChatRole
+import box.tink.hybrid.data.AppSettings
+import box.tink.hybrid.data.DownloadProgress
+import box.tink.hybrid.data.MessageEntity
+import box.tink.hybrid.data.ModelStore
+import box.tink.hybrid.data.StoredModel
+import java.util.UUID
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+data class UiMessage(
+  val id: String,
+  val role: ChatRole,
+  val content: String,
+  val backendName: String?,
+)
+
+data class ChatUiState(
+  val messages: List<UiMessage> = emptyList(),
+  val draft: String = "",
+  val sending: Boolean = false,
+  val error: String? = null,
+  val notice: String? = null,
+  val settings: AppSettings = AppSettings(),
+  val models: List<StoredModel> = emptyList(),
+  val ollamaModels: List<String> = emptyList(),
+  val ollamaStatus: String? = null,
+  val downloadBytes: Long? = null,
+  val downloadTotal: Long? = null,
+  val showSizeWarning: SizeWarningAction? = null,
+  val pendingImport: Boolean = false,
+)
+
+sealed class SizeWarningAction {
+  data object Import : SizeWarningAction()
+
+  data class Download(val url: String) : SizeWarningAction()
+}
+
+class ChatViewModel(private val app: HybridApplication) : ViewModel() {
+  private val _state = MutableStateFlow(ChatUiState(settings = app.settingsStore.load()))
+  val state: StateFlow<ChatUiState> = _state.asStateFlow()
+
+  private var sendJob: Job? = null
+  private var downloadJob: Job? = null
+
+  init {
+    viewModelScope.launch {
+      app.database.messages().observeAll().collect { rows ->
+        _state.update { current ->
+          current.copy(messages = rows.map { it.toUi() })
+        }
+      }
+    }
+    refreshModels()
+  }
+
+  fun onDraftChange(value: String) {
+    _state.update { it.copy(draft = value) }
+  }
+
+  fun selectBackend(id: BackendId) {
+    val next = _state.value.settings.copy(selectedBackend = id)
+    persist(next)
+  }
+
+  fun updateSettings(transform: (AppSettings) -> AppSettings) {
+    persist(transform(_state.value.settings))
+  }
+
+  fun send() {
+    val text = _state.value.draft.trim()
+    if (text.isEmpty() || _state.value.sending) return
+    val settings = app.settingsStore.load()
+    persist(settings)
+    sendJob =
+      viewModelScope.launch {
+        val userId = UUID.randomUUID().toString()
+        val assistantId = UUID.randomUUID().toString()
+        val now = System.currentTimeMillis()
+        app.database.messages().insert(
+          MessageEntity(userId, ChatRole.USER.name, text, null, now),
+        )
+        app.database.messages().insert(
+          MessageEntity(
+            assistantId,
+            ChatRole.ASSISTANT.name,
+            "",
+            settings.selectedBackend.displayName,
+            now + 1,
+          ),
+        )
+        _state.update { it.copy(draft = "", sending = true, error = null, notice = null) }
+        val history =
+          app.database.messages().getAll().filter { it.id != assistantId }.map {
+            ChatMessage(ChatRole.valueOf(it.role), it.content)
+          }
+        val assembled = StringBuilder()
+        try {
+          app.router.streamChat(settings.selectedBackend, history).collect { event ->
+            when (event) {
+              is ChatEvent.Token -> {
+                assembled.append(event.text)
+                app.database.messages().updateContent(assistantId, assembled.toString())
+              }
+              is ChatEvent.Notice -> _state.update { it.copy(notice = event.text) }
+              is ChatEvent.Completed -> Unit
+              is ChatEvent.Error -> {
+                _state.update { it.copy(error = event.message) }
+                if (assembled.isEmpty()) {
+                  app.database.messages().updateContent(assistantId, "Fehler: ${event.message}")
+                }
+              }
+            }
+          }
+        } catch (e: CancellationException) {
+          app.liteRtBackend.cancel()
+          if (assembled.isEmpty()) {
+            app.database.messages().updateContent(assistantId, "(abgebrochen)")
+          }
+          throw e
+        } catch (e: Exception) {
+          _state.update { it.copy(error = e.message ?: "Unbekannter Fehler") }
+        } finally {
+          _state.update { it.copy(sending = false) }
+        }
+      }
+  }
+
+  fun cancel() {
+    app.liteRtBackend.cancel()
+    sendJob?.cancel()
+    sendJob = null
+    _state.update { it.copy(sending = false) }
+  }
+
+  fun clearHistory() {
+    viewModelScope.launch { app.database.messages().clear() }
+  }
+
+  fun requestImport() {
+    _state.update { it.copy(showSizeWarning = SizeWarningAction.Import) }
+  }
+
+  fun requestDownload() {
+    val url = _state.value.settings.downloadUrl.ifBlank { ModelStore.DEFAULT_DOWNLOAD_URL }
+    _state.update { it.copy(showSizeWarning = SizeWarningAction.Download(url)) }
+  }
+
+  fun dismissSizeWarning() {
+    _state.update { it.copy(showSizeWarning = null, pendingImport = false) }
+  }
+
+  fun confirmSizeWarning() {
+    when (val action = _state.value.showSizeWarning) {
+      SizeWarningAction.Import ->
+        _state.update { it.copy(showSizeWarning = null, pendingImport = true) }
+      is SizeWarningAction.Download -> {
+        _state.update { it.copy(showSizeWarning = null) }
+        startDownload(action.url)
+      }
+      null -> Unit
+    }
+  }
+
+  fun importConsumed() {
+    _state.update { it.copy(pendingImport = false) }
+  }
+
+  fun importUri(uri: android.net.Uri) {
+    viewModelScope.launch {
+      try {
+        app.liteRtBackend.unload()
+        app.modelStore.importFromUri(uri)
+        refreshModels()
+        _state.update { it.copy(error = null, notice = "Modell importiert.") }
+      } catch (e: Exception) {
+        _state.update { it.copy(error = e.message ?: "Import fehlgeschlagen.") }
+      }
+    }
+  }
+
+  fun deleteModels() {
+    viewModelScope.launch {
+      app.liteRtBackend.unload()
+      app.modelStore.deleteAll()
+      refreshModels()
+      _state.update { it.copy(notice = "On-Device-Modell gelöscht.") }
+    }
+  }
+
+  fun checkOllama() {
+    viewModelScope.launch {
+      persist(_state.value.settings)
+      val check = app.ollamaBackend.checkHost()
+      if (check.isFailure) {
+        _state.update {
+          it.copy(
+            ollamaStatus = check.exceptionOrNull()?.message ?: "Host nicht erreichbar.",
+            error = check.exceptionOrNull()?.message,
+          )
+        }
+        return@launch
+      }
+      val models = app.ollamaBackend.listModels()
+      models.fold(
+        onSuccess = { names ->
+          _state.update {
+            it.copy(
+              ollamaModels = names,
+              ollamaStatus = "Host erreichbar. ${names.size} Modell(e).",
+              error = null,
+            )
+          }
+        },
+        onFailure = { err ->
+          _state.update {
+            it.copy(ollamaStatus = err.message, error = err.message)
+          }
+        },
+      )
+    }
+  }
+
+  private fun startDownload(url: String) {
+    downloadJob?.cancel()
+    downloadJob =
+      viewModelScope.launch {
+        try {
+          app.liteRtBackend.unload()
+          app.modelStore.download(url).collect { progress ->
+            when (progress) {
+              is DownloadProgress.Running ->
+                _state.update {
+                  it.copy(downloadBytes = progress.bytesRead, downloadTotal = progress.totalBytes)
+                }
+              is DownloadProgress.Finished -> {
+                refreshModels()
+                _state.update {
+                  it.copy(
+                    downloadBytes = null,
+                    downloadTotal = null,
+                    notice = "Download abgeschlossen.",
+                    error = null,
+                  )
+                }
+              }
+            }
+          }
+        } catch (e: CancellationException) {
+          _state.update { it.copy(downloadBytes = null, downloadTotal = null) }
+          throw e
+        } catch (e: Exception) {
+          _state.update {
+            it.copy(
+              downloadBytes = null,
+              downloadTotal = null,
+              error = e.message ?: "Download fehlgeschlagen.",
+            )
+          }
+        }
+      }
+  }
+
+  private fun persist(settings: AppSettings) {
+    app.settingsStore.save(settings)
+    _state.update { it.copy(settings = settings) }
+  }
+
+  private fun refreshModels() {
+    _state.update { it.copy(models = app.modelStore.listModels()) }
+  }
+
+  private fun MessageEntity.toUi() =
+    UiMessage(id, ChatRole.valueOf(role), content, backendName)
+
+  companion object {
+    fun factory(app: HybridApplication): ViewModelProvider.Factory =
+      object : ViewModelProvider.Factory {
+        @Suppress("UNCHECKED_CAST")
+        override fun <T : ViewModel> create(modelClass: Class<T>): T = ChatViewModel(app) as T
+      }
+  }
+}

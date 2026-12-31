@@ -1,0 +1,75 @@
+package box.tink.hybrid.data
+
+import android.content.Context
+import android.content.SharedPreferences
+import androidx.security.crypto.EncryptedSharedPreferences
+import androidx.security.crypto.MasterKey
+import box.tink.hybrid.backend.BackendId
+
+data class AppSettings(
+  val selectedBackend: BackendId = BackendId.ON_DEVICE,
+  val geminiApiKey: String = "",
+  val openAiBaseUrl: String = "",
+  val openAiApiKey: String = "",
+  val openAiModel: String = "",
+  val ollamaHost: String = "",
+  val ollamaModel: String = "",
+  val downloadUrl: String = ModelStore.DEFAULT_DOWNLOAD_URL,
+)
+
+class SecureSettingsStore(context: Context) {
+  private val prefs: SharedPreferences
+
+  init {
+    val masterKey =
+      MasterKey.Builder(context).setKeyScheme(MasterKey.KeyScheme.AES256_GCM).build()
+    prefs =
+      EncryptedSharedPreferences.create(
+        context,
+        "tink_secure_prefs",
+        masterKey,
+        EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+        EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
+      )
+  }
+
+  fun load(): AppSettings =
+    AppSettings(
+      selectedBackend =
+        runCatching { BackendId.valueOf(prefs.getString(KEY_BACKEND, BackendId.ON_DEVICE.name)!!) }
+          .getOrDefault(BackendId.ON_DEVICE),
+      geminiApiKey = prefs.getString(KEY_GEMINI, "").orEmpty(),
+      openAiBaseUrl = prefs.getString(KEY_OPENAI_BASE, "").orEmpty(),
+      openAiApiKey = prefs.getString(KEY_OPENAI_KEY, "").orEmpty(),
+      openAiModel = prefs.getString(KEY_OPENAI_MODEL, "").orEmpty(),
+      ollamaHost = prefs.getString(KEY_OLLAMA_HOST, "").orEmpty(),
+      ollamaModel = prefs.getString(KEY_OLLAMA_MODEL, "").orEmpty(),
+      downloadUrl = prefs.getString(KEY_DOWNLOAD_URL, ModelStore.DEFAULT_DOWNLOAD_URL)
+        ?: ModelStore.DEFAULT_DOWNLOAD_URL,
+    )
+
+  fun save(settings: AppSettings) {
+    prefs
+      .edit()
+      .putString(KEY_BACKEND, settings.selectedBackend.name)
+      .putString(KEY_GEMINI, settings.geminiApiKey)
+      .putString(KEY_OPENAI_BASE, settings.openAiBaseUrl)
+      .putString(KEY_OPENAI_KEY, settings.openAiApiKey)
+      .putString(KEY_OPENAI_MODEL, settings.openAiModel)
+      .putString(KEY_OLLAMA_HOST, settings.ollamaHost)
+      .putString(KEY_OLLAMA_MODEL, settings.ollamaModel)
+      .putString(KEY_DOWNLOAD_URL, settings.downloadUrl)
+      .apply()
+  }
+
+  companion object {
+    private const val KEY_BACKEND = "backend"
+    private const val KEY_GEMINI = "gemini_key"
+    private const val KEY_OPENAI_BASE = "openai_base"
+    private const val KEY_OPENAI_KEY = "openai_key"
+    private const val KEY_OPENAI_MODEL = "openai_model"
+    private const val KEY_OLLAMA_HOST = "ollama_host"
+    private const val KEY_OLLAMA_MODEL = "ollama_model"
+    private const val KEY_DOWNLOAD_URL = "download_url"
+  }
+}

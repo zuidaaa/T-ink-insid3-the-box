@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Cleartext is permitted at the platform level because LAN Ollama hosts are
+  user-entered IP addresses, which this file cannot list in advance.
+  The app itself refuses HTTP unless the host is private, localhost, or *.local.
+  Public hosts must use HTTPS.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>
