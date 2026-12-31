@@ -90,11 +90,14 @@ class StreamAndRedirectTest {
       ).execute().use { response ->
         assertEquals(200, response.code)
       }
-      first.takeRequest()
+      val original = first.takeRequest()
       val redirected = second.takeRequest()
+      assertEquals(null, original.getHeader(RedirectPolicyInterceptor.ORIGIN_HEADER))
+      assertEquals(null, original.getHeader(RedirectPolicyInterceptor.FIRST_HOP_HEADER))
       assertEquals(null, redirected.getHeader("x-goog-api-key"))
       assertEquals(null, redirected.getHeader("Authorization"))
       assertEquals(null, redirected.getHeader(RedirectPolicyInterceptor.ORIGIN_HEADER))
+      assertEquals(null, redirected.getHeader(RedirectPolicyInterceptor.FIRST_HOP_HEADER))
     } finally {
       first.shutdown()
       second.shutdown()

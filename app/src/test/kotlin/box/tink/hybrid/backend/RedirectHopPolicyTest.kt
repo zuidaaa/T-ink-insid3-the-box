@@ -94,7 +94,15 @@ class RedirectHopPolicyTest {
         publicOnly(host)
       }
     }
-    assertNull(RedirectHopPolicy.check("attacker.example", "https", "attacker.example", flippingOrigin))
+    assertNull(
+      RedirectHopPolicy.check(
+        "attacker.example",
+        "https",
+        "attacker.example",
+        flippingOrigin,
+        firstHop = true,
+      ),
+    )
     assertEquals(
       RedirectHopPolicy.LOCAL_REDIRECT,
       RedirectHopPolicy.check("attacker.example", "http", "127.0.0.1", flippingOrigin),
@@ -114,6 +122,81 @@ class RedirectHopPolicyTest {
       RedirectHopPolicy.LOCAL_REDIRECT,
       RedirectHopPolicy.check("mixed.example", "https", "192.168.1.10", mixedOrigin),
     )
+  }
+
+  @Test
+  fun firstHopHttpsHostnameMayResolveToLanOrLoopback() {
+    val resolvesToLan: (String) -> List<InetAddress> = { host ->
+      if (host == "nas.example") {
+        listOf(InetAddress.getByName("10.0.0.8"))
+      } else {
+        publicOnly(host)
+      }
+    }
+    assertNull(
+      RedirectHopPolicy.check(
+        "nas.example",
+        "https",
+        "nas.example",
+        resolvesToLan,
+        firstHop = true,
+      ),
+    )
+
+    val resolvesToLoopback: (String) -> List<InetAddress> = { host ->
+      if (host == "llm.internal") {
+        listOf(InetAddress.getByName("127.0.0.1"))
+      } else {
+        publicOnly(host)
+      }
+    }
+    assertNull(
+      RedirectHopPolicy.check(
+        "llm.internal",
+        "https",
+        "llm.internal",
+        resolvesToLoopback,
+        firstHop = true,
+      ),
+    )
+  }
+
+  @Test
+  fun firstHopCleartextHostnameIsStillRejectedEvenIfDnsReturnsAPrivateAddress() {
+    val resolvesToLan: (String) -> List<InetAddress> = { host ->
+      if (host == "nas.example") {
+        listOf(InetAddress.getByName("10.0.0.8"))
+      } else {
+        publicOnly(host)
+      }
+    }
+    assertEquals(
+      "Cleartext-HTTP ist nur für private LAN-Adressen, localhost oder .local erlaubt.",
+      RedirectHopPolicy.check(
+        "nas.example",
+        "http",
+        "nas.example",
+        resolvesToLan,
+        firstHop = true,
+      ),
+    )
+  }
+
+  @Test
+  fun laterHopFromHttpsLanHostnameStillCannotReachAnotherLocalHost() {
+    val resolvesToLan: (String) -> List<InetAddress> = { host ->
+      if (host == "nas.example") {
+        listOf(InetAddress.getByName("10.0.0.8"))
+      } else {
+        publicOnly(host)
+      }
+    }
+    assertEquals(
+      RedirectHopPolicy.LOCAL_REDIRECT,
+      RedirectHopPolicy.check("nas.example", "https", "192.168.1.10", resolvesToLan),
+    )
+    assertNull(RedirectHopPolicy.check("nas.example", "https", "nas.example", resolvesToLan))
+    assertNull(RedirectHopPolicy.check("nas.example", "https", "nas.example.", resolvesToLan))
   }
 
   @Test
