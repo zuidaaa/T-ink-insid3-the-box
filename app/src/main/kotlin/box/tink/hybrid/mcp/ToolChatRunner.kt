@@ -486,7 +486,7 @@ class ToolChatRunner(
       val refreshed = server.copy(approvedTools = kept)
       if (index >= 0) updatedServers[index] = refreshed
       discovery.tools.filter { it.approved && it.eligible }.forEach { view ->
-        if (byName.containsKey(view.tool.name)) return@forEach
+        if (byName.values.any { it.tool.name == view.tool.name }) return@forEach
         val bound = BoundTool(refreshed, view.tool)
         byName[view.tool.name] = bound
         val exposed =
@@ -498,10 +498,17 @@ class ToolChatRunner(
             ),
             secrets + McpSettingsCodec.secretsOf(server),
           )
-        if (exposed.name != view.tool.name && !byName.containsKey(exposed.name)) {
-          byName[exposed.name] = bound
+        var llmName = exposed.name
+        if (llmName != view.tool.name || byName[llmName] !== bound) {
+          var suffix = 1
+          llmName = "redacted_tool_$suffix"
+          while (byName.containsKey(llmName)) {
+            suffix += 1
+            llmName = "redacted_tool_$suffix"
+          }
+          byName[llmName] = bound
         }
-        definitions += exposed
+        definitions += exposed.copy(name = llmName)
       }
     }
     return PreparedTools(

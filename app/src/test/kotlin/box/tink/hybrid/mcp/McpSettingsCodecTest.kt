@@ -63,6 +63,8 @@ class McpSettingsCodecTest {
     val redacted = redactSecrets(leaked, McpSettingsCodec.secretsOf(server))
     assertFalse(redacted.contains("super-secret-token"))
     assertFalse(redacted.contains("header-secret"))
+    val prefixed = redactSecrets("tok-secret-long", listOf("tok", "tok-secret-long"))
+    assertEquals("***", prefixed)
     assertEquals("••••••••", McpSettingsCodec.maskSecret(server.bearerToken))
     assertEquals("", McpSettingsCodec.maskSecret(""))
   }

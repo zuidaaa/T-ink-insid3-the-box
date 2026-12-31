@@ -109,7 +109,7 @@ class ChatViewModel(private val app: HybridApplication) : ViewModel() {
   private val turnController =
     ChatTurnController(
       RoomChatMessageStore(app.database.messages()),
-      onStopBackend = { app.liteRtBackend.cancel() },
+      onStopBackend = { turn -> app.liteRtBackend.cancelOwnedTurn(turn) },
     )
 
   init {
@@ -154,6 +154,7 @@ class ChatViewModel(private val app: HybridApplication) : ViewModel() {
     val settings = app.settingsStore.load()
     persist(settings)
     val generation = sendClearGate.nextGeneration()
+    app.liteRtBackend.bindOwner(generation)
     _state.update {
       it.copy(
         draft = "",
@@ -298,8 +299,11 @@ class ChatViewModel(private val app: HybridApplication) : ViewModel() {
       )
     }
     sendClearGate.launchClear(viewModelScope, sending) {
-      app.database.messages().clear()
-      _state.update { it.copy(clearingHistory = false) }
+      try {
+        app.database.messages().clear()
+      } finally {
+        _state.update { it.copy(clearingHistory = false) }
+      }
     }
   }
 

@@ -95,6 +95,21 @@ class OllamaToolCallAccumulatorTest {
   }
 
   @Test
+  fun laterChunkCanSupplyArgumentsForTheSameCall() {
+    val accumulator = OllamaToolCallAccumulator()
+    accumulator.accept(
+      """{"message":{"tool_calls":[{"function":{"index":0,"name":"search"}}]},"done":false}""",
+    )
+    accumulator.accept(
+      """{"message":{"tool_calls":[{"function":{"index":0,"name":"search","arguments":{"q":"box"}}}]},"done":true}""",
+    )
+    assertNull(accumulator.malformedReason())
+    val call = accumulator.completedCalls().single()
+    assertEquals("search", call.name)
+    assertEquals("""{"q":"box"}""", call.arguments)
+  }
+
+  @Test
   fun generatesDeterministicIdWhenOmitted() {
     val accumulator = OllamaToolCallAccumulator()
     accumulator.accept(

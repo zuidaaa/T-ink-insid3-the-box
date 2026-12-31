@@ -448,8 +448,8 @@ class OllamaToolCallAccumulator {
           else -> partial.arguments = argsElement.toString()
         }
       } else if (partial.arguments.isBlank()) {
-        partial.arguments = "{}"
-        partial.argsComplete = true
+        // Leave arguments incomplete until a later chunk supplies them.
+        partial.argsComplete = false
       }
     }
   }

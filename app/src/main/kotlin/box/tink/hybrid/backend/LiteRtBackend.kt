@@ -36,6 +36,8 @@ class LiteRtBackend(
 
   @Volatile private var activeGenerationId: Long = 0
 
+  @Volatile private var ownerTurn: Int = 0
+
   override fun streamChat(messages: List<ChatMessage>): Flow<ChatEvent> =
     flow {
         val path = modelPath()
@@ -112,6 +114,10 @@ class LiteRtBackend(
       }
       .flowOn(Dispatchers.IO)
 
+  fun bindOwner(turn: Int) {
+    ownerTurn = turn
+  }
+
   fun cancel() {
     cancelOwned(generations.active)
   }
@@ -123,6 +129,11 @@ class LiteRtBackend(
     } catch (_: Exception) {
       // Cancellation is best-effort; the UI still stops collecting.
     }
+  }
+
+  fun cancelOwnedTurn(turn: Int) {
+    if (turn == 0 || ownerTurn != turn) return
+    cancel()
   }
 
   fun currentGenerationId(): Long = generations.active

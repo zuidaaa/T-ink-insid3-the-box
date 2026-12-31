@@ -23,14 +23,18 @@ class SequentialCancelRaceTest {
     val backend = ScopedOnDeviceBackend()
     val store = InMemoryStore()
     var generation = 0
+    var ownerTurn = 0
     val controller =
-      ChatTurnController(store) {
-        backend.cancelOwned(backend.currentGenerationId())
+      ChatTurnController(store) { turn ->
+        if (ownerTurn == turn) {
+          backend.cancelOwned(backend.currentGenerationId())
+        }
       }
 
     val firstStarted = CompletableDeferred<Unit>()
     backend.onStarted = { firstStarted.complete(Unit) }
     val firstGeneration = ++generation
+    ownerTurn = firstGeneration
     val first =
       launch {
         controller.runSequentialTurn(
@@ -53,6 +57,7 @@ class SequentialCancelRaceTest {
     val secondStarted = CompletableDeferred<Unit>()
     backend.onStarted = { secondStarted.complete(Unit) }
     val secondGeneration = ++generation
+    ownerTurn = secondGeneration
     val second =
       launch {
         controller.runSequentialTurn(

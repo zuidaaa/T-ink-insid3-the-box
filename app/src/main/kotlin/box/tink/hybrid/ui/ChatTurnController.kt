@@ -38,7 +38,7 @@ interface ChatTurnCallbacks {
 class ChatTurnController(
   private val store: ChatMessageStore,
   private val sequentialTimeoutMs: Long = SequentialRefineRunner.OVERALL_TIMEOUT_MS,
-  private val onStopBackend: () -> Unit = {},
+  private val onStopBackend: (Int) -> Unit = {},
 ) {
   suspend fun runPlainTurn(
     router: BackendRouter,
@@ -123,9 +123,7 @@ class ChatTurnController(
     }
     val runner =
       SequentialRefineRunner(router, backendId, sequentialTimeoutMs) {
-        if (callbacks.isCurrent(generation)) {
-          onStopBackend()
-        }
+        onStopBackend(generation)
       }
     try {
       val result =

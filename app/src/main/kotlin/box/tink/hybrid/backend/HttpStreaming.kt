@@ -60,9 +60,13 @@ fun OkHttpClient.streamLines(request: Request): Flow<String> =
 
 fun redactSecrets(text: String, secrets: List<String>): String {
   var out = text
-  secrets.filter { it.isNotBlank() }.forEach { secret ->
-    out = out.replace(secret, "***")
-  }
+  secrets
+    .filter { it.isNotBlank() }
+    .distinct()
+    .sortedByDescending { it.length }
+    .forEach { secret ->
+      out = out.replace(secret, "***")
+    }
   return out
 }
 

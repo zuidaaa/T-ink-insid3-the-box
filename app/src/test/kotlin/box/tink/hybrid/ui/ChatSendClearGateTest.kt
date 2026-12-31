@@ -58,6 +58,26 @@ class ChatSendClearGateTest {
   }
 
   @Test
+  fun failedClearDoesNotLeaveTheGateStuck() = runTest {
+    val gate = ChatSendClearGate()
+    var clearing = true
+    val clear =
+      gate.launchClear(this, sending = false) {
+        try {
+          error("wipe failed")
+        } catch (_: IllegalStateException) {
+          // Production clearHistory also resets the flag in finally.
+        } finally {
+          clearing = false
+        }
+      }
+    clear.join()
+    gate.awaitClear()
+    assertFalse(clearing)
+    assertFalse(gate.isClearing)
+  }
+
+  @Test
   fun cancelledReplyDoesNotReappearAfterClear() = runTest {
     val store = mutableListOf<MessageEntity>()
     val gate = ChatSendClearGate()

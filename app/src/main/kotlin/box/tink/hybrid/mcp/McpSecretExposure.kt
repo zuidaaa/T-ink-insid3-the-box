@@ -25,7 +25,7 @@ object McpSecretExposure {
         live?.let { addAll(McpSettingsCodec.secretsOf(it)) }
         extraServer?.let { addAll(McpSettingsCodec.secretsOf(it)) }
       }
-    return values.filter { it.isNotBlank() }.distinct()
+    return values.filter { it.isNotBlank() }.distinct().sortedByDescending { it.length }
   }
 
   fun redactText(text: String, secrets: List<String>): String = redactSecretsAndFragments(text, secrets)
@@ -49,12 +49,20 @@ object McpSecretExposure {
 
   fun redactJson(element: JsonElement, secrets: List<String>): JsonElement =
     when (element) {
-      is JsonObject ->
-        JsonObject(
-          element.entries.associate { (key, value) ->
-            redactSecrets(key, secrets) to redactJson(value, secrets)
-          },
-        )
+      is JsonObject -> {
+        val redacted = linkedMapOf<String, JsonElement>()
+        element.forEach { (key, value) ->
+          val base = redactSecrets(key, secrets)
+          var next = base
+          var suffix = 2
+          while (redacted.containsKey(next)) {
+            next = "${base}_$suffix"
+            suffix += 1
+          }
+          redacted[next] = redactJson(value, secrets)
+        }
+        JsonObject(redacted)
+      }
       is JsonArray -> JsonArray(element.map { redactJson(it, secrets) })
       is JsonPrimitive ->
         if (element.isString) {

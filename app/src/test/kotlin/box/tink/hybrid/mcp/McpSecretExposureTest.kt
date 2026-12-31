@@ -36,6 +36,29 @@ class McpSecretExposureTest {
   }
 
   @Test
+  fun redactSecretsLongestFirstWhenOneSecretIsPrefixOfAnother() {
+    val redacted =
+      McpSecretExposure.redactThenCap(
+        "leak tok and tok-secret-long",
+        listOf("tok", "tok-secret-long"),
+      )
+    assertFalse(redacted.contains("tok-secret-long"))
+    assertFalse(redacted.contains("-secret-long"))
+    assertTrue(redacted.contains("***"))
+  }
+
+  @Test
+  fun redactJsonKeepsCollidingRedactedKeysDistinct() {
+    val schema =
+      json.parseToJsonElement(
+        """{"short-secret":{"type":"string"},"short-secret-extra":{"type":"number"}}""",
+      ).jsonObject
+    val redacted = McpSecretExposure.redactJson(schema, listOf("short-secret", "short-secret-extra")).jsonObject
+    assertEquals(2, redacted.size)
+    assertFalse(redacted.toString().contains("short-secret"))
+  }
+
+  @Test
   fun redactToolDefinitionScrubsNameDescriptionAndSchema() {
     val schema =
       json.parseToJsonElement(
