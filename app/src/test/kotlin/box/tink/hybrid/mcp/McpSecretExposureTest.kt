@@ -74,6 +74,18 @@ class McpSecretExposureTest {
   }
 
   @Test
+  fun dependentRequiredKeysStayDistinctWhenPropertiesAreMissing() {
+    val schema =
+      json.parseToJsonElement(
+        """{"type":"object","dependentRequired":{"short-secret":["q"],"short-secret-extra":["r"]}}""",
+      ).jsonObject
+    val redacted = McpSecretExposure.redactJson(schema, listOf("short-secret", "short-secret-extra")).jsonObject
+    val dependent = redacted["dependentRequired"]!!.jsonObject
+    assertEquals(2, dependent.size)
+    assertFalse(dependent.toString().contains("short-secret"))
+  }
+
+  @Test
   fun redactToolDefinitionScrubsNameDescriptionAndSchema() {
     val schema =
       json.parseToJsonElement(

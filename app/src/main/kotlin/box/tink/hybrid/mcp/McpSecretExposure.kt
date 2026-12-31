@@ -101,10 +101,14 @@ object McpSecretExposure {
     secrets: List<String>,
     propertyRenames: Map<String, String>,
   ): JsonObject {
+    val rewrittenKeys =
+      value.keys.associateWith { key ->
+        propertyRenames[key] ?: redactSecrets(key, secrets)
+      }
+    val uniqueKeys = uniquifyMappedKeys(rewrittenKeys)
     val redacted = linkedMapOf<String, JsonElement>()
     value.forEach { (key, nested) ->
-      val next = propertyRenames[key] ?: redactSecrets(key, secrets)
-      redacted[next] =
+      redacted[uniqueKeys.getValue(key)] =
         if (nested is JsonArray) {
           JsonArray(nested.map { rewriteSchemaName(it, secrets, propertyRenames) })
         } else {
@@ -127,11 +131,13 @@ object McpSecretExposure {
     return redactJson(element, secrets, propertyRenames)
   }
 
-  private fun uniqueRedactedKeys(keys: Set<String>, secrets: List<String>): Map<String, String> {
+  private fun uniqueRedactedKeys(keys: Set<String>, secrets: List<String>): Map<String, String> =
+    uniquifyMappedKeys(keys.associateWith { key -> redactSecrets(key, secrets) })
+
+  private fun uniquifyMappedKeys(mapped: Map<String, String>): Map<String, String> {
     val used = linkedSetOf<String>()
     val renames = linkedMapOf<String, String>()
-    keys.forEach { key ->
-      val base = redactSecrets(key, secrets)
+    mapped.forEach { (key, base) ->
       var next = base
       var suffix = 2
       while (!used.add(next)) {
