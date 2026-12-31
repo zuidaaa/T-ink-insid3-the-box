@@ -1,38 +1,81 @@
 package box.tink.hybrid.backend
 
+import java.net.InetAddress
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
 
 class RedirectHopPolicyTest {
+  private val publicOnly: (String) -> List<InetAddress> = {
+    listOf(InetAddress.getByName("1.1.1.1"))
+  }
+
   @Test
   fun publicOriginCannotRedirectOntoLoopbackOrLan() {
     assertEquals(
       RedirectHopPolicy.LOCAL_REDIRECT,
-      RedirectHopPolicy.check("api.openai.com", "http", "127.0.0.1"),
+      RedirectHopPolicy.check("api.openai.com", "http", "127.0.0.1", publicOnly),
     )
     assertEquals(
       RedirectHopPolicy.LOCAL_REDIRECT,
-      RedirectHopPolicy.check("generativelanguage.googleapis.com", "https", "192.168.1.10"),
+      RedirectHopPolicy.check("generativelanguage.googleapis.com", "https", "192.168.1.10", publicOnly),
     )
     assertEquals(
       RedirectHopPolicy.LOCAL_REDIRECT,
-      RedirectHopPolicy.check("huggingface.co", "http", "169.254.169.254"),
+      RedirectHopPolicy.check("huggingface.co", "http", "169.254.169.254", publicOnly),
+    )
+  }
+
+  @Test
+  fun publicOriginCannotRedirectOntoUnspecifiedTrailingDotOrResolvedLocalHosts() {
+    val localLiterals =
+      listOf("0.0.0.0", "::", "0", "localhost.", "127.0.0.1.", "printer.local.", "[::]")
+    localLiterals.forEach { hop ->
+      assertEquals(
+        hop,
+        RedirectHopPolicy.LOCAL_REDIRECT,
+        RedirectHopPolicy.check("api.openai.com", "https", hop, publicOnly),
+      )
+    }
+
+    val resolvesToLoopback: (String) -> List<InetAddress> = { host ->
+      if (host == "rebind.example") {
+        listOf(InetAddress.getByName("127.0.0.1"))
+      } else {
+        publicOnly(host)
+      }
+    }
+    assertEquals(
+      RedirectHopPolicy.LOCAL_REDIRECT,
+      RedirectHopPolicy.check("api.openai.com", "https", "rebind.example", resolvesToLoopback),
+    )
+
+    val resolvesToLan: (String) -> List<InetAddress> = { host ->
+      if (host == "nas.example") {
+        listOf(InetAddress.getByName("1.1.1.1"), InetAddress.getByName("10.0.0.8"))
+      } else {
+        publicOnly(host)
+      }
+    }
+    assertEquals(
+      RedirectHopPolicy.LOCAL_REDIRECT,
+      RedirectHopPolicy.check("huggingface.co", "https", "nas.example", resolvesToLan),
     )
   }
 
   @Test
   fun lanOriginMayStayOnTheLan() {
-    assertNull(RedirectHopPolicy.check("192.168.1.10", "http", "192.168.1.20"))
-    assertNull(RedirectHopPolicy.check("localhost", "http", "127.0.0.1"))
+    assertNull(RedirectHopPolicy.check("192.168.1.10", "http", "192.168.1.20", publicOnly))
+    assertNull(RedirectHopPolicy.check("localhost", "http", "127.0.0.1", publicOnly))
+    assertNull(RedirectHopPolicy.check("localhost.", "http", "0.0.0.0", publicOnly))
   }
 
   @Test
   fun publicHttpsRedirectStaysPublic() {
-    assertNull(RedirectHopPolicy.check("huggingface.co", "https", "cdn.example.com"))
+    assertNull(RedirectHopPolicy.check("huggingface.co", "https", "cdn.example.com", publicOnly))
     assertEquals(
       "Cleartext-HTTP ist nur für private LAN-Adressen, localhost oder .local erlaubt.",
-      RedirectHopPolicy.check("huggingface.co", "http", "cdn.example.com"),
+      RedirectHopPolicy.check("huggingface.co", "http", "cdn.example.com", publicOnly),
     )
   }
 }

@@ -151,20 +151,51 @@ object LanHostPolicy {
   private fun hostForUrl(host: String): String =
     if (host.contains(':') && !host.startsWith("[")) "[$host]" else host
 
+  /** Lowercases, strips brackets/zone IDs, and drops a trailing DNS root dot. */
+  fun normalizeHost(host: String): String {
+    var normalized = host.trim().lowercase().removePrefix("[").removeSuffix("]")
+    val zone = normalized.indexOf('%')
+    if (zone >= 0) {
+      normalized = normalized.substring(0, zone)
+    }
+    return normalized.trimEnd('.')
+  }
+
   fun isLoopback(host: String): Boolean {
-    val h = host.lowercase().removePrefix("[").removeSuffix("]")
-    if (h == "localhost" || h == "127.0.0.1" || h == "::1") return true
-    return parseIp(h)?.isLoopbackAddress == true
+    val h = normalizeHost(host)
+    if (h == "localhost" || h.endsWith(".localhost")) return true
+    val ip = parseIp(h) ?: return false
+    val address = mappedIpv4(ip) ?: ip
+    return address.isLoopbackAddress || address.isAnyLocalAddress
   }
 
   fun isLanHost(host: String): Boolean {
-    val h = host.lowercase().removePrefix("[").removeSuffix("]")
-    if (h == "localhost" || h.endsWith(".local")) return true
+    val h = normalizeHost(host)
+    if (h.isEmpty()) return false
+    if (h == "localhost" || h.endsWith(".localhost") || h.endsWith(".local")) return true
     val ip = parseIp(h) ?: return false
-    return ip.isLoopbackAddress ||
+    return isLocalAddress(ip)
+  }
+
+  fun isIpLiteral(host: String): Boolean = parseIp(normalizeHost(host)) != null
+
+  fun isLocalAddress(address: InetAddress): Boolean {
+    val ip = mappedIpv4(address) ?: address
+    return ip.isAnyLocalAddress ||
+      ip.isLoopbackAddress ||
       ip.isSiteLocalAddress ||
       ip.isLinkLocalAddress ||
       isUniqueLocalIpv6(ip)
+  }
+
+  fun lookup(host: String): List<InetAddress> {
+    val h = normalizeHost(host)
+    if (h.isEmpty()) return emptyList()
+    return try {
+      InetAddress.getAllByName(h).toList()
+    } catch (_: Exception) {
+      emptyList()
+    }
   }
 
   private fun isUniqueLocalIpv6(address: InetAddress): Boolean {
@@ -172,6 +203,30 @@ object LanHostPolicy {
     if (bytes.size != 16) return false
     val first = bytes[0].toInt() and 0xFF
     return first == 0xFC || first == 0xFD
+  }
+
+  private fun mappedIpv4(address: InetAddress): InetAddress? {
+    val bytes = address.address
+    if (bytes.size != 16) return null
+    val mapped =
+      bytes[0] == 0.toByte() &&
+        bytes[1] == 0.toByte() &&
+        bytes[2] == 0.toByte() &&
+        bytes[3] == 0.toByte() &&
+        bytes[4] == 0.toByte() &&
+        bytes[5] == 0.toByte() &&
+        bytes[6] == 0.toByte() &&
+        bytes[7] == 0.toByte() &&
+        bytes[8] == 0.toByte() &&
+        bytes[9] == 0.toByte() &&
+        bytes[10] == 0xff.toByte() &&
+        bytes[11] == 0xff.toByte()
+    if (!mapped) return null
+    return try {
+      InetAddress.getByAddress(bytes.copyOfRange(12, 16))
+    } catch (_: Exception) {
+      null
+    }
   }
 
   private fun parseIp(host: String): InetAddress? {
