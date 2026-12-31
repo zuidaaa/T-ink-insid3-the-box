@@ -111,6 +111,51 @@ class BackendRouterTest {
   }
 
   @Test
+  fun sequentialRefineStaysOnThePinnedBackend() = runTest {
+    val onDevice = RecordingBackend("local")
+    val gemini = RecordingBackend("gemini")
+    val openai = RecordingBackend("openai")
+    val router =
+      BackendRouter(
+        mapOf(
+          BackendId.ON_DEVICE to onDevice,
+          BackendId.GEMINI to gemini,
+          BackendId.OPENAI_COMPAT to openai,
+        ),
+      )
+
+    val result =
+      SequentialRefineRunner(router, BackendId.ON_DEVICE)
+        .run(listOf(user("hi")), "hi", SilentSequentialCallbacks)
+
+    assertEquals("local", result.finalText)
+    assertEquals(3, onDevice.calls)
+    assertEquals(0, gemini.calls)
+    assertEquals(0, openai.calls)
+  }
+
+  @Test
+  fun sequentialRefineDoesNotFallBackWhenPinnedBackendFails() = runTest {
+    val onDevice = FailingBackend("On-Device-Modell fehlt")
+    val gemini = RecordingBackend("gemini")
+    val router =
+      BackendRouter(
+        mapOf(
+          BackendId.ON_DEVICE to onDevice,
+          BackendId.GEMINI to gemini,
+        ),
+      )
+
+    val result =
+      SequentialRefineRunner(router, BackendId.ON_DEVICE)
+        .run(listOf(user("hi")), "hi", SilentSequentialCallbacks)
+
+    assertTrue(result.error!!.contains("On-Device-Modell fehlt"))
+    assertEquals(1, onDevice.calls)
+    assertEquals(0, gemini.calls)
+  }
+
+  @Test
   fun doesNotFallBackWhenLanFails() = runTest {
     val ollama = FailingBackend("Ollama-Host fehlt")
     val gemini = RecordingBackend("gemini")
@@ -129,6 +174,18 @@ class BackendRouterTest {
   }
 
   private fun user(text: String) = ChatMessage(ChatRole.USER, text)
+
+  private object SilentSequentialCallbacks : SequentialRefineCallbacks {
+    override suspend fun onStage(stage: SequentialStage) = Unit
+
+    override suspend fun onBackendNotice(text: String) = Unit
+
+    override suspend fun onDraftReady(draft: String) = Unit
+
+    override suspend fun onCritiqueReady(critique: String) = Unit
+
+    override suspend fun onRevisionToken(text: String) = Unit
+  }
 
   private class RecordingBackend(private val token: String) : LlmBackend {
     var calls = 0

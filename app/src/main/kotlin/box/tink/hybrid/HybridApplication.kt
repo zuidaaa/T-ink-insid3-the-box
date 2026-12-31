@@ -124,6 +124,9 @@ class HybridApplication : Application() {
     )
 
   fun snapshotToolBackend(settings: box.tink.hybrid.data.AppSettings): box.tink.hybrid.backend.LlmBackend =
+    snapshotChatBackend(settings)
+
+  fun snapshotChatBackend(settings: box.tink.hybrid.data.AppSettings): box.tink.hybrid.backend.LlmBackend =
     when (settings.selectedBackend) {
       BackendId.OPENAI_COMPAT -> snapshotOpenAiBackend(settings)
       BackendId.GEMINI ->
@@ -142,6 +145,9 @@ class HybridApplication : Application() {
         )
       BackendId.ON_DEVICE -> liteRtBackend
     }
+
+  fun snapshotRouter(settings: box.tink.hybrid.data.AppSettings): BackendRouter =
+    BackendRouter(mapOf(settings.selectedBackend to snapshotChatBackend(settings)))
 
   private fun baseClient(): OkHttpClient =
     OkHttpClient.Builder()

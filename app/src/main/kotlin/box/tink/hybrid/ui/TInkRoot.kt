@@ -92,6 +92,7 @@ fun TInkRoot(app: HybridApplication) {
         onCancel = viewModel::cancel,
         onClear = viewModel::clearHistory,
         onSelectBackend = viewModel::selectBackend,
+        onSequentialRefine = viewModel::setSequentialRefineEnabled,
         onOpenSettings = { screen = Screen.SETTINGS },
       )
     Screen.SETTINGS ->
@@ -100,6 +101,7 @@ fun TInkRoot(app: HybridApplication) {
         onBack = { screen = Screen.CHAT },
         onUpdate = viewModel::updateSettings,
         onSelectBackend = viewModel::selectBackend,
+        onSequentialRefine = viewModel::setSequentialRefineEnabled,
         onImport = viewModel::requestImport,
         onDownload = viewModel::requestDownload,
         onDeleteModels = viewModel::deleteModels,
@@ -213,18 +215,21 @@ private fun ChatScreen(
   onCancel: () -> Unit,
   onClear: () -> Unit,
   onSelectBackend: (BackendId) -> Unit,
+  onSequentialRefine: (Boolean) -> Unit,
   onOpenSettings: () -> Unit,
 ) {
   val listState = rememberLazyListState()
   val liveCount = if (state.liveAssistant != null) 1 else 0
   val activityCount = state.toolActivities.size
+  val traceCount = if (state.sequentialTrace != null) 1 else 0
   LaunchedEffect(
     state.messages.size,
     state.messages.lastOrNull()?.content,
     state.liveAssistant?.content,
     activityCount,
+    traceCount,
   ) {
-    val total = state.messages.size + liveCount + activityCount
+    val total = state.messages.size + liveCount + activityCount + traceCount
     if (total > 0) {
       listState.animateScrollToItem(total - 1)
     }
@@ -260,6 +265,24 @@ private fun ChatScreen(
           )
         }
       }
+      Row(
+        modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+      ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+          Text("Gründlich / 3-Schritte-Modus", style = MaterialTheme.typography.labelLarge)
+          Text(
+            "Aus: eine Antwort. Ein: Entwurf, Kritik, Überarbeitung auf dem gewählten Backend.",
+            style = MaterialTheme.typography.bodySmall,
+          )
+        }
+        Switch(
+          checked = state.settings.sequentialRefineEnabled,
+          onCheckedChange = onSequentialRefine,
+          enabled = !state.sending,
+        )
+      }
       state.notice?.let {
         Text(it, color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(top = 8.dp))
       }
@@ -284,6 +307,11 @@ private fun ChatScreen(
         }
         items(state.toolActivities, key = { it.id }) { activity ->
           ToolActivityCard(activity)
+        }
+        state.sequentialTrace?.let { trace ->
+          item(key = "sequential-trace") {
+            SequentialTraceCard(trace)
+          }
         }
       }
       Row(modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp)) {
@@ -317,6 +345,32 @@ private fun MessageBubble(message: UiMessage) {
   Column(modifier = Modifier.fillMaxWidth()) {
     Text(title, style = MaterialTheme.typography.labelMedium)
     Text(message.content.ifBlank { "…" }, style = MaterialTheme.typography.bodyLarge)
+  }
+}
+
+@Composable
+private fun SequentialTraceCard(trace: SequentialTrace) {
+  var expanded by remember { mutableStateOf(false) }
+  Card(modifier = Modifier.fillMaxWidth().clickable { expanded = !expanded }) {
+    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+      Text("3-Schritte-Modus: Entwurf und Kritik", style = MaterialTheme.typography.labelLarge)
+      Text(
+        "Nur im Speicher. Nicht im Verlauf und nicht in späteren Anfragen.",
+        style = MaterialTheme.typography.bodySmall,
+      )
+      if (expanded) {
+        if (trace.draft.isNotBlank()) {
+          Text("Entwurf:", style = MaterialTheme.typography.labelMedium)
+          Text(trace.draft, style = MaterialTheme.typography.bodySmall)
+        }
+        if (trace.critique.isNotBlank()) {
+          Text("Kritik:", style = MaterialTheme.typography.labelMedium)
+          Text(trace.critique, style = MaterialTheme.typography.bodySmall)
+        }
+      } else {
+        Text("Tippen zum Aufklappen", style = MaterialTheme.typography.bodySmall)
+      }
+    }
   }
 }
 
@@ -360,6 +414,7 @@ private fun SettingsScreen(
   onBack: () -> Unit,
   onUpdate: ((box.tink.hybrid.data.AppSettings) -> box.tink.hybrid.data.AppSettings) -> Unit,
   onSelectBackend: (BackendId) -> Unit,
+  onSequentialRefine: (Boolean) -> Unit,
   onImport: () -> Unit,
   onDownload: () -> Unit,
   onDeleteModels: () -> Unit,
@@ -395,6 +450,24 @@ private fun SettingsScreen(
           selected = state.settings.selectedBackend == id,
           onClick = { onSelectBackend(id) },
           label = { Text(id.displayName) },
+        )
+      }
+
+      Text("Antwortqualität", style = MaterialTheme.typography.titleMedium)
+      Text(
+        "Standardmäßig aus. Der 3-Schritte-Modus erzeugt Entwurf, Kritik und eine Überarbeitung auf genau dem gewählten Backend. MCP-Tools und dieser Modus schließen sich für einen Durchlauf aus: bei beiden Schaltern gilt der 3-Schritte-Modus ohne Tool-Aufrufe.",
+        style = MaterialTheme.typography.bodySmall,
+      )
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+      ) {
+        Text("Gründlich / 3-Schritte-Modus")
+        Switch(
+          checked = state.settings.sequentialRefineEnabled,
+          onCheckedChange = onSequentialRefine,
+          enabled = !state.sending,
         )
       }
 

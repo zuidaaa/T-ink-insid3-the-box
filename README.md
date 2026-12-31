@@ -7,6 +7,7 @@ Lizenz: AGPL-3.0. Siehe [LICENSE](LICENSE).
 ## Was die APK macht
 
 - Chat mit Streaming und Abbrechen. Jede Assistentenantwort zeigt den Backend-Namen.
+- Optionaler **Gründlich / 3-Schritte-Modus** (standardmäßig aus): Entwurf, Kritik, eine Überarbeitung. Alle drei Schritte laufen auf dem beim Senden gewählten Backend. Nur die überarbeitete Antwort landet im Verlauf.
 - Backend-Wahl: On-Device, Ollama-LAN, Gemini, OpenAI-kompatibel.
 - On-Device: `.litertlm`-Modell importieren oder per HTTPS laden, mit Fortschritt und Löschen. GPU zuerst, CPU-Fallback im selben Backend, sichtbar in der UI.
 - Ollama im LAN: Host prüfen, Modellliste über `/api/tags`, Chat über `/api/chat`.
@@ -60,6 +61,7 @@ Ohne Kabel: APK auf das Gerät kopieren und über den Dateimanager installieren 
 3. **Gemini:** API-Key eintragen. Der Key wird als Header `x-goog-api-key` gesendet.
 4. **OpenAI-kompatibel:** Base-URL, Key und Modellname eintragen.
 5. **MCP (optional):** Server-URL speichern, danach „Server prüfen / Tools laden“. Vor der ersten Verbindung erscheint eine Zustimmung. Öffentliche Hosts brauchen HTTPS. Cleartext-HTTP nur im LAN, mit Warnung. Tool-Aufrufe im Chat gibt es mit OpenAI-kompatibel, Gemini und Ollama-LAN, nach einmaliger Pairing-Bestätigung je Backend und vor jedem Aufruf. On-Device bleibt ohne Tool-Aufrufe.
+6. **3-Schritte-Modus (optional):** In der Chat-Leiste oder in den Einstellungen einschalten. Die App sendet drei Anfragen an dasselbe Backend: Entwurf mit begrenztem Verlauf, Kritik nur zu Frage und Entwurf, dann die gestreamte Überarbeitung. Schlägt ein Schritt fehl, stoppt der Durchlauf ohne Backend-Wechsel. MCP-Tools und der 3-Schritte-Modus sind für einen Durchlauf gegenseitig ausgeschlossen: sind beide aktiv, gilt der 3-Schritte-Modus ohne Tool-Aufrufe, damit Pairing und Freigabe unverändert bleiben.
 
 Fehlt Netz, Key, Modell oder LAN-Host, erscheint die Fehlermeldung. Die App wechselt nicht selbst auf Gemini oder den OpenAI-Endpoint. Ollama und ein OpenAI-kompatibler Server im LAN brauchen kein Internet. Cleartext und Weiterleitungen werden auf jedem Hop erneut geprüft. Ein öffentlicher HTTPS-Host darf nicht auf localhost oder das LAN umleiten.
 
@@ -74,7 +76,8 @@ Auf dem Gerät:
 3. Ollama-LAN: Rechner im gleichen Netz, Host prüfen, Modell wählen, Chat senden. Öffentlichen HTTP-Host eintragen und die Ablehnung prüfen.
 4. Gemini und OpenAI-kompatibel: Key bzw. URL setzen, Streaming prüfen. Key löschen und die sichtbare Fehlermeldung prüfen.
 5. App beenden und neu starten: Verlauf und Einstellungen müssen lokal erhalten bleiben.
+6. 3-Schritte-Modus einschalten, eine Nachricht senden: Hinweise Schritt 1/3 bis 3/3, gestreamte Überarbeitung, im Verlauf nur die Endantwort. Abbrechen und Leeren müssen den Durchlauf stoppen. Bei eingeschalteten MCP-Tools darf kein Tool-Aufruf starten.
 
 ## Nicht enthalten
 
-Bilder, Audio, Tool-Calling für On-Device, Play-Store-Release, Firebase, llama.cpp, automatisches Routing nach Prompt-Länge. MCP-Tool-Aufrufe im Chat gelten für OpenAI-kompatibel, Gemini und Ollama-LAN.
+Bilder, Audio, Tool-Calling für On-Device, Play-Store-Release, Firebase, llama.cpp, automatisches Routing nach Prompt-Länge. MCP-Tool-Aufrufe im Chat gelten für OpenAI-kompatibel, Gemini und Ollama-LAN. Der 3-Schritte-Modus ruft keine MCP-Tools auf.

@@ -17,6 +17,7 @@ data class AppSettings(
   val ollamaHost: String = "",
   val ollamaModel: String = "",
   val downloadUrl: String = ModelStore.DEFAULT_DOWNLOAD_URL,
+  val sequentialRefineEnabled: Boolean = false,
 )
 
 class SecureSettingsStore(context: Context) {
@@ -48,6 +49,7 @@ class SecureSettingsStore(context: Context) {
       ollamaModel = prefs.getString(KEY_OLLAMA_MODEL, "").orEmpty(),
       downloadUrl = prefs.getString(KEY_DOWNLOAD_URL, ModelStore.DEFAULT_DOWNLOAD_URL)
         ?: ModelStore.DEFAULT_DOWNLOAD_URL,
+      sequentialRefineEnabled = prefs.getBoolean(KEY_SEQUENTIAL_REFINE, false),
     )
 
   fun save(settings: AppSettings) {
@@ -61,6 +63,7 @@ class SecureSettingsStore(context: Context) {
       .putString(KEY_OLLAMA_HOST, settings.ollamaHost)
       .putString(KEY_OLLAMA_MODEL, settings.ollamaModel)
       .putString(KEY_DOWNLOAD_URL, settings.downloadUrl)
+      .putBoolean(KEY_SEQUENTIAL_REFINE, settings.sequentialRefineEnabled)
       .apply()
   }
 
@@ -79,6 +82,7 @@ class SecureSettingsStore(context: Context) {
     private const val KEY_OLLAMA_HOST = "ollama_host"
     private const val KEY_OLLAMA_MODEL = "ollama_model"
     private const val KEY_DOWNLOAD_URL = "download_url"
+    private const val KEY_SEQUENTIAL_REFINE = "sequential_refine"
     const val KEY_MCP_SERVERS = "mcp_servers"
   }
 }

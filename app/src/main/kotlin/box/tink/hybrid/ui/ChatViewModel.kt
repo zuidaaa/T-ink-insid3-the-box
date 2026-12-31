@@ -5,7 +5,6 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import box.tink.hybrid.HybridApplication
 import box.tink.hybrid.backend.BackendId
-import box.tink.hybrid.backend.ChatEvent
 import box.tink.hybrid.backend.ChatMessage
 import box.tink.hybrid.backend.ChatRole
 import box.tink.hybrid.backend.LanHostPolicy
@@ -70,6 +69,7 @@ data class ChatUiState(
   val toolActivities: List<ToolActivity> = emptyList(),
   val pendingToolApproval: PendingToolApproval? = null,
   val pendingLlmPairingBackend: String? = null,
+  val sequentialTrace: SequentialTrace? = null,
 )
 
 sealed class SizeWarningAction {
@@ -96,6 +96,11 @@ class ChatViewModel(private val app: HybridApplication) : ViewModel() {
   private var mcpDiscoverGeneration = 0
   private var pairingWait: CompletableDeferred<Boolean>? = null
   private var approvalWait: CompletableDeferred<Boolean>? = null
+  private val turnController =
+    ChatTurnController(
+      RoomChatMessageStore(app.database.messages()),
+      onStopBackend = { app.liteRtBackend.cancel() },
+    )
 
   init {
     viewModelScope.launch {
@@ -121,6 +126,10 @@ class ChatViewModel(private val app: HybridApplication) : ViewModel() {
     persist(transform(_state.value.settings))
   }
 
+  fun setSequentialRefineEnabled(enabled: Boolean) {
+    persist(_state.value.settings.copy(sequentialRefineEnabled = enabled))
+  }
+
   fun send() {
     val text = _state.value.draft.trim()
     if (text.isEmpty() || _state.value.sending) return
@@ -137,6 +146,7 @@ class ChatViewModel(private val app: HybridApplication) : ViewModel() {
         toolActivities = emptyList(),
         pendingToolApproval = null,
         pendingLlmPairingBackend = null,
+        sequentialTrace = null,
       )
     }
     sendJob =
@@ -148,13 +158,31 @@ class ChatViewModel(private val app: HybridApplication) : ViewModel() {
           MessageEntity(userId, ChatRole.USER.name, text, null, now),
         )
         val mcpSnapshot = app.settingsStore.loadMcpSettings()
-        val useTools =
-          mcpSnapshot.toolsEnabled && app.router.supportsToolCalling(settings.selectedBackend)
+        val supportsTools = app.router.supportsToolCalling(settings.selectedBackend)
+        val mode =
+          ChatTurnPlanner.mode(
+            sequentialEnabled = settings.sequentialRefineEnabled,
+            mcpToolsEnabled = mcpSnapshot.toolsEnabled,
+            backendSupportsTools = supportsTools,
+          )
         try {
-          if (useTools) {
-            runToolTurn(settings, mcpSnapshot, assistantId, now, generation)
-          } else {
-            runPlainTurn(settings, assistantId, now)
+          when (mode) {
+            ChatTurnMode.SEQUENTIAL ->
+              runSequentialTurn(
+                settings = settings,
+                userPrompt = text,
+                assistantId = assistantId,
+                now = now,
+                generation = generation,
+                mcpPausedNotice =
+                  ChatTurnPlanner.mcpPausedNotice(
+                    sequentialEnabled = true,
+                    mcpToolsEnabled = mcpSnapshot.toolsEnabled,
+                    backendSupportsTools = supportsTools,
+                  ),
+              )
+            ChatTurnMode.TOOLS -> runToolTurn(settings, mcpSnapshot, assistantId, now, generation)
+            ChatTurnMode.PLAIN -> runPlainTurn(settings, assistantId, now, generation)
           }
         } catch (e: CancellationException) {
           throw e
@@ -233,16 +261,21 @@ class ChatViewModel(private val app: HybridApplication) : ViewModel() {
   }
 
   fun clearHistory() {
+    val inFlight = sendJob
     if (_state.value.sending) {
       cancel()
     }
-    viewModelScope.launch { app.database.messages().clear() }
+    viewModelScope.launch {
+      inFlight?.join()
+      app.database.messages().clear()
+    }
     _state.update {
       it.copy(
         liveAssistant = null,
         toolActivities = emptyList(),
         pendingToolApproval = null,
         pendingLlmPairingBackend = null,
+        sequentialTrace = null,
       )
     }
   }
@@ -525,59 +558,64 @@ class ChatViewModel(private val app: HybridApplication) : ViewModel() {
     settings: AppSettings,
     assistantId: String,
     now: Long,
+    generation: Int,
   ) {
-    app.database.messages().insert(
-      MessageEntity(
-        assistantId,
-        ChatRole.ASSISTANT.name,
-        "",
-        settings.selectedBackend.displayName,
-        now + 1,
-      ),
+    turnController.runPlainTurn(
+      router = app.router,
+      backendId = settings.selectedBackend,
+      assistantId = assistantId,
+      now = now,
+      generation = generation,
+      callbacks = turnCallbacks(),
     )
-    val history =
-      ChatHistory.forRequest(
-        app.database.messages().getAll()
-          .filter { it.id != assistantId }
-          .map { ChatMessage(ChatRole.valueOf(it.role), it.content) },
-      )
-    val assembled = StringBuilder()
-    try {
-      app.router.streamChat(settings.selectedBackend, history).collect { event ->
-        when (event) {
-          is ChatEvent.Token -> {
-            assembled.append(event.text)
-            app.database.messages().updateContent(assistantId, assembled.toString())
-          }
-          is ChatEvent.Notice -> _state.update { it.copy(notice = event.text) }
-          is ChatEvent.Completed -> Unit
-          is ChatEvent.ToolCalls ->
-            _state.update {
-              it.copy(error = "Backend ${settings.selectedBackend.displayName} hat unerwartete Tool-Aufrufe geliefert.")
-            }
-          is ChatEvent.Error -> {
-            _state.update { it.copy(error = event.message) }
-            if (assembled.isEmpty()) {
-              app.database.messages().deleteById(assistantId)
-            }
-          }
+  }
+
+  private suspend fun runSequentialTurn(
+    settings: AppSettings,
+    userPrompt: String,
+    assistantId: String,
+    now: Long,
+    generation: Int,
+    mcpPausedNotice: String?,
+  ) {
+    turnController.runSequentialTurn(
+      router = app.snapshotRouter(settings),
+      backendId = settings.selectedBackend,
+      userPrompt = userPrompt,
+      assistantId = assistantId,
+      now = now,
+      generation = generation,
+      mcpPausedNotice = mcpPausedNotice,
+      callbacks = turnCallbacks(),
+    )
+  }
+
+  private fun turnCallbacks(): ChatTurnCallbacks =
+    object : ChatTurnCallbacks {
+      override fun isCurrent(generation: Int): Boolean = generation == sendGeneration
+
+      override suspend fun onNotice(text: String) {
+        _state.update { it.copy(notice = text) }
+      }
+
+      override suspend fun onError(text: String) {
+        _state.update { it.copy(error = text) }
+      }
+
+      override suspend fun onLiveAssistant(id: String, content: String, backendName: String) {
+        _state.update {
+          it.copy(liveAssistant = UiMessage(id, ChatRole.ASSISTANT, content, backendName))
         }
       }
-      if (assembled.isEmpty()) {
-        app.database.messages().deleteById(assistantId)
+
+      override suspend fun onClearLiveAssistant() {
+        _state.update { it.copy(liveAssistant = null) }
       }
-    } catch (e: CancellationException) {
-      if (assembled.isEmpty()) {
-        app.database.messages().deleteById(assistantId)
-      }
-      throw e
-    } catch (e: Exception) {
-      _state.update { it.copy(error = e.message ?: "Unbekannter Fehler") }
-      if (assembled.isEmpty()) {
-        app.database.messages().deleteById(assistantId)
+
+      override suspend fun onSequentialTrace(trace: SequentialTrace?) {
+        _state.update { it.copy(sequentialTrace = trace) }
       }
     }
-  }
 
   private suspend fun runToolTurn(
     settings: AppSettings,
