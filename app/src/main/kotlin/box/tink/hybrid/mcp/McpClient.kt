@@ -9,6 +9,8 @@ import box.tink.hybrid.backend.redactSecrets
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -30,6 +32,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okio.Buffer
+import okio.BufferedSource
 
 class McpClient(
   private val client: OkHttpClient,
@@ -40,28 +43,31 @@ class McpClient(
 ) {
   private val json = Json { ignoreUnknownKeys = true }
   private val nextId = AtomicInteger(1)
+  private val mutex = Mutex()
   private val sessions = mutableMapOf<String, Session>()
   private val discoveredByServer = mutableMapOf<String, List<McpTool>>()
 
   suspend fun discoverTools(server: McpServerConfig): McpDiscoveryResult =
     withContext(Dispatchers.IO) {
-      val endpoint = resolve(server)
-      val tools =
-        try {
-          ensureReady(server, endpoint)
-          listAllTools(server, endpoint)
-        } catch (e: SessionExpiredException) {
-          resetSession(server)
-          ensureReady(server, endpoint)
-          listAllTools(server, endpoint)
-        }
-      discoveredByServer[server.id] = tools
-      val (views, _) = McpToolPolicy.reconcile(tools, server.approvedTools)
-      McpDiscoveryResult(
-        tools = views,
-        invalidatedNames = views.filter { it.invalidated }.map { it.tool.name },
-        cleartextWarning = endpoint.cleartextWarning,
-      )
+      mutex.withLock {
+        val endpoint = resolve(server)
+        val tools =
+          try {
+            ensureReady(server, endpoint)
+            listAllTools(server, endpoint)
+          } catch (e: SessionExpiredException) {
+            resetSession(server, endpoint)
+            ensureReady(server, endpoint)
+            listAllTools(server, endpoint)
+          }
+        discoveredByServer[sessionKey(server, endpoint)] = tools
+        val (views, _) = McpToolPolicy.reconcile(tools, server.approvedTools)
+        McpDiscoveryResult(
+          tools = views,
+          invalidatedNames = views.filter { it.invalidated }.map { it.tool.name },
+          cleartextWarning = endpoint.cleartextWarning,
+        )
+      }
     }
 
   suspend fun callTool(
@@ -70,23 +76,25 @@ class McpClient(
     arguments: JsonObject = JsonObject(emptyMap()),
   ): JsonObject =
     withContext(Dispatchers.IO) {
-      val discovered = discoveredByServer[server.id]?.find { it.name == name }
-      if (!McpToolPolicy.isCallAllowed(name, discovered, server.approvedTools)) {
-        throw McpException("Tool ist nicht freigegeben oder nicht als nur-lesen zulässig.")
-      }
-      val endpoint = resolve(server)
-      ensureReady(server, endpoint)
-      val params =
-        buildJsonObject {
-          put("name", name)
-          put("arguments", arguments)
+      mutex.withLock {
+        val endpoint = resolve(server)
+        val discovered = discoveredByServer[sessionKey(server, endpoint)]?.find { it.name == name }
+        if (!McpToolPolicy.isCallAllowed(name, discovered, server.approvedTools)) {
+          throw McpException("Tool ist nicht freigegeben oder nicht als nur-lesen zulässig.")
         }
-      try {
-        request(server, endpoint, "tools/call", params, notification = false).jsonObject
-      } catch (e: SessionExpiredException) {
-        resetSession(server)
         ensureReady(server, endpoint)
-        throw McpException("MCP-Sitzung abgelaufen. Tool-Aufruf wurde nicht wiederholt.")
+        val params =
+          buildJsonObject {
+            put("name", name)
+            put("arguments", arguments)
+          }
+        try {
+          request(server, endpoint, "tools/call", params, notification = false).jsonObject
+        } catch (e: SessionExpiredException) {
+          resetSession(server, endpoint)
+          ensureReady(server, endpoint)
+          throw McpException("MCP-Sitzung abgelaufen. Tool-Aufruf wurde nicht wiederholt.")
+        }
       }
     }
 
@@ -104,10 +112,13 @@ class McpClient(
   }
 
   private fun ensureReady(server: McpServerConfig, endpoint: ResolvedMcpEndpoint) {
-    val session = sessions.getOrPut(server.id) { Session() }
+    val session = sessions.getOrPut(sessionKey(server, endpoint)) { Session() }
     if (session.initialized) return
     initialize(server, endpoint, session)
   }
+
+  private fun sessionKey(server: McpServerConfig, endpoint: ResolvedMcpEndpoint): String =
+    "${server.id}|${endpoint.url}"
 
   private fun initialize(server: McpServerConfig, endpoint: ResolvedMcpEndpoint, session: Session) {
     session.sessionId = null
@@ -178,7 +189,7 @@ class McpClient(
     notification: Boolean,
     sessionOverride: Session? = null,
   ): JsonElement {
-    val session = sessionOverride ?: sessions.getOrPut(server.id) { Session() }
+    val session = sessionOverride ?: sessions.getOrPut(sessionKey(server, endpoint)) { Session() }
     val id = if (notification) null else nextId.getAndIncrement()
     val payload =
       buildJsonObject {
@@ -286,11 +297,11 @@ class McpClient(
     val source = response.body?.source() ?: throw McpException("Leere MCP-Antwort.")
     val parser = SseParser()
     var bytes = 0
-    while (!source.exhausted()) {
-      val line = source.readUtf8Line() ?: break
+    while (true) {
+      val line = readCappedSseLine(source, bytes) ?: break
       bytes += line.toByteArray(Charsets.UTF_8).size + 1
       if (bytes > maxResponseBytes) {
-        throw McpException("MCP-Antwort überschreitet ${maxResponseBytes / 1024} KB.")
+        throw oversized()
       }
       parser.accept(line.removeSuffix("\r")).forEach { payload ->
         matchSsePayload(payload, expectedId)?.let { return it }
@@ -301,6 +312,29 @@ class McpClient(
     }
     throw McpException("MCP-SSE-Stream endete ohne passende JSON-RPC-Antwort.")
   }
+
+  private fun readCappedSseLine(source: BufferedSource, alreadyRead: Int): String? {
+    val limit = maxResponseBytes - alreadyRead
+    if (limit <= 0) throw oversized()
+    var scanned = 0L
+    while (true) {
+      val newline = source.indexOf('\n'.code.toByte(), scanned, limit.toLong() + 1)
+      if (newline != -1L) {
+        if (newline > limit) throw oversized()
+        return source.readUtf8(newline + 1).removeSuffix("\n")
+      }
+      if (source.buffer.size > limit) throw oversized()
+      if (!source.request(minOf(limit.toLong() + 1, scanned + 8192))) {
+        if (source.buffer.size > limit) throw oversized()
+        if (source.buffer.size == 0L) return null
+        return source.readUtf8()
+      }
+      scanned = source.buffer.size
+    }
+  }
+
+  private fun oversized(): McpException =
+    McpException("MCP-Antwort überschreitet ${maxResponseBytes / 1024} KB.")
 
   private fun matchSsePayload(payload: String, expectedId: Int): JsonObject? {
     val element =
@@ -349,8 +383,8 @@ class McpClient(
       client
     }
 
-  private fun resetSession(server: McpServerConfig) {
-    sessions[server.id] = Session()
+  private fun resetSession(server: McpServerConfig, endpoint: ResolvedMcpEndpoint) {
+    sessions[sessionKey(server, endpoint)] = Session()
   }
 
   private fun readCapped(response: Response): String {
@@ -363,7 +397,7 @@ class McpClient(
       if (read < 0) break
       total += read
       if (total > maxResponseBytes) {
-        throw McpException("MCP-Antwort überschreitet ${maxResponseBytes / 1024} KB.")
+        throw oversized()
       }
     }
     return buffer.readUtf8()

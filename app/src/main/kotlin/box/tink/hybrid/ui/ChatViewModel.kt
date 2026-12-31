@@ -83,6 +83,7 @@ class ChatViewModel(private val app: HybridApplication) : ViewModel() {
   private var sendJob: Job? = null
   private var downloadJob: Job? = null
   private var sendGeneration = 0
+  private var mcpDiscoverGeneration = 0
 
   init {
     viewModelScope.launch {
@@ -318,6 +319,7 @@ class ChatViewModel(private val app: HybridApplication) : ViewModel() {
   }
 
   fun requestMcpDiscover(id: String) {
+    if (_state.value.mcpDiscovering) return
     if (!saveMcpServer(id)) return
     val server = app.settingsStore.loadMcpSettings().servers.find { it.id == id } ?: return
     if (server.url.isBlank()) {
@@ -341,6 +343,7 @@ class ChatViewModel(private val app: HybridApplication) : ViewModel() {
   }
 
   fun confirmMcpConsent() {
+    if (_state.value.mcpDiscovering) return
     val id = _state.value.mcpConsentServerId ?: return
     val server = _state.value.mcp.servers.find { it.id == id } ?: return
     persistMcp(McpSettingsCodec.upsertServer(_state.value.mcp, server.copy(consentGranted = true)))
@@ -471,15 +474,20 @@ class ChatViewModel(private val app: HybridApplication) : ViewModel() {
   }
 
   private fun discoverMcp(id: String) {
+    if (_state.value.mcpDiscovering) return
     val server = app.settingsStore.loadMcpSettings().servers.find { it.id == id } ?: return
+    val generation = ++mcpDiscoverGeneration
+    val snapshotUrl = server.url.trim()
     _state.update { it.copy(mcpDiscovering = true, mcpStatus = "MCP-Server wird geprüft…", error = null) }
     viewModelScope.launch {
       try {
         val result = app.mcpClient.discoverTools(server)
+        if (generation != mcpDiscoverGeneration) return@launch
+        val latest = app.settingsStore.loadMcpSettings()
+        val current = latest.servers.find { it.id == id } ?: return@launch
+        if (current.url.trim() != snapshotUrl) return@launch
         val kept =
           result.tools.filter { it.approved }.map { ApprovedMcpTool(it.tool.name, it.fingerprint) }
-        val latest = app.settingsStore.loadMcpSettings()
-        val current = latest.servers.find { it.id == id } ?: server
         persistMcp(McpSettingsCodec.upsertServer(latest, current.copy(approvedTools = kept)))
         val notice =
           if (result.invalidatedNames.isEmpty()) {
@@ -505,11 +513,14 @@ class ChatViewModel(private val app: HybridApplication) : ViewModel() {
       } catch (e: CancellationException) {
         throw e
       } catch (e: Exception) {
+        if (generation != mcpDiscoverGeneration) return@launch
         val secrets = McpSettingsCodec.secretsOf(server)
         val message = redactSecrets(e.message ?: "MCP-Server nicht erreichbar.", secrets)
         _state.update { it.copy(mcpStatus = message, error = message) }
       } finally {
-        _state.update { it.copy(mcpDiscovering = false) }
+        if (generation == mcpDiscoverGeneration) {
+          _state.update { it.copy(mcpDiscovering = false) }
+        }
       }
     }
   }

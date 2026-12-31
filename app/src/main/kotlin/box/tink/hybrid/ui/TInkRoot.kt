@@ -503,6 +503,7 @@ private fun McpServerEditor(
     Switch(
       checked = server.enabled,
       onCheckedChange = { enabled -> onUpdate { it.copy(enabled = enabled) } },
+      enabled = !discovering,
     )
   }
   OutlinedTextField(
@@ -510,6 +511,7 @@ private fun McpServerEditor(
     onValueChange = { value -> onUpdate { it.copy(displayName = value) } },
     modifier = Modifier.fillMaxWidth(),
     label = { Text("Anzeigename") },
+    enabled = !discovering,
   )
   OutlinedTextField(
     value = server.url,
@@ -517,6 +519,7 @@ private fun McpServerEditor(
     modifier = Modifier.fillMaxWidth(),
     label = { Text("MCP-Server-URL") },
     placeholder = { Text("https://mcp.example.com/mcp") },
+    enabled = !discovering,
   )
   if (endpoint?.cleartextWarning == true) {
     Text(
@@ -534,6 +537,7 @@ private fun McpServerEditor(
     modifier = Modifier.fillMaxWidth(),
     label = { Text("Bearer-Token (optional)") },
     visualTransformation = PasswordVisualTransformation(),
+    enabled = !discovering,
   )
   OutlinedTextField(
     value = headerDraft,
@@ -542,6 +546,7 @@ private fun McpServerEditor(
     label = { Text("Zusätzliche Header") },
     placeholder = { Text("X-Api-Key: …") },
     visualTransformation = PasswordVisualTransformation(),
+    enabled = !discovering,
   )
   Text(
     "Speichern baut keine Verbindung auf. Token und Header bleiben verschlüsselt und werden nicht angezeigt.",
@@ -576,7 +581,7 @@ private fun McpServerEditor(
         Checkbox(
           checked = discovered.approved,
           onCheckedChange = { checked -> onToggleTool(discovered.tool.name, checked) },
-          enabled = enabled,
+          enabled = enabled && !discovering,
         )
         Column(modifier = Modifier.weight(1f)) {
           Text(discovered.tool.name)

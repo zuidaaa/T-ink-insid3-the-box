@@ -248,6 +248,57 @@ class McpClientTest {
   }
 
   @Test
+  fun changingServerUrlStartsANewSession() = runTest {
+    val first = MockWebServer()
+    val second = MockWebServer()
+    first.dispatcher = jsonRpcDispatcher("session-a", "one")
+    second.dispatcher = jsonRpcDispatcher("session-b", "two")
+    first.start()
+    second.start()
+    try {
+      val client = mcpClient()
+      val firstResult = client.discoverTools(config(first).copy(id = "srv"))
+      assertEquals("one", firstResult.tools.single().tool.name)
+      first.takeRequest()
+      first.takeRequest()
+      first.takeRequest()
+
+      val secondResult = client.discoverTools(config(second).copy(id = "srv"))
+      assertEquals("two", secondResult.tools.single().tool.name)
+      val initialize = second.takeRequest()
+      assertEquals("initialize", methodOf(initialize.body.clone().readUtf8()))
+      assertEquals(null, initialize.getHeader(McpClient.HEADER_SESSION))
+      val initialized = second.takeRequest()
+      assertEquals("session-b", initialized.getHeader(McpClient.HEADER_SESSION))
+    } finally {
+      first.shutdown()
+      second.shutdown()
+    }
+  }
+
+  @Test
+  fun oversizedSseLineIsRejectedBeforeBuffering() = runTest {
+    val server = MockWebServer()
+    val huge = "x".repeat(McpHttp.MAX_RESPONSE_BYTES + 32)
+    server.enqueue(
+      MockResponse()
+        .setHeader("Content-Type", "text/event-stream")
+        .setBody("data: $huge\n\n"),
+    )
+    server.start()
+    try {
+      try {
+        mcpClient().discoverTools(config(server))
+        fail("expected failure")
+      } catch (e: Exception) {
+        assertTrue(e.message!!.contains("überschreitet"))
+      }
+    } finally {
+      server.shutdown()
+    }
+  }
+
+  @Test
   fun toolsCallHonorsAllowlistAndDoesNotRetryAfter404() = runTest {
     val server = MockWebServer()
     var callCount = 0
@@ -311,7 +362,10 @@ class McpClientTest {
       url = server.url("/mcp").toString(),
     )
 
-  private fun jsonRpcDispatcher(): Dispatcher =
+  private fun jsonRpcDispatcher(
+    session: String = "session-1",
+    toolName: String = "search",
+  ): Dispatcher =
     object : Dispatcher() {
       override fun dispatch(request: RecordedRequest): MockResponse {
         val body = request.body.clone().readUtf8()
@@ -322,10 +376,10 @@ class McpClientTest {
             jsonResult(
               id,
               """{"protocolVersion":"2025-06-18","capabilities":{},"serverInfo":{"name":"test","version":"1"}}""",
-              session = "session-1",
+              session = session,
             )
           "notifications/initialized" -> MockResponse().setResponseCode(202)
-          "tools/list" -> jsonResult(id, """{"tools":[${toolJson("search")}]}""")
+          "tools/list" -> jsonResult(id, """{"tools":[${toolJson(toolName)}]}""")
           else -> MockResponse().setResponseCode(400)
         }
       }
