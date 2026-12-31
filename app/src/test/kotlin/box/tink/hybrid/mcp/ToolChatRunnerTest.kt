@@ -438,6 +438,13 @@ class ToolChatRunnerTest {
   }
 
   @Test
+  fun onDeviceToolTurnsGetALongerActiveBudget() {
+    assertEquals(ToolChatRunner.ACTIVE_TIMEOUT_MS, ToolChatRunner.timeoutMsFor(BackendId.OPENAI_COMPAT))
+    assertEquals(ToolChatRunner.ON_DEVICE_ACTIVE_TIMEOUT_MS, ToolChatRunner.timeoutMsFor(BackendId.ON_DEVICE))
+    assertTrue(ToolChatRunner.ON_DEVICE_ACTIVE_TIMEOUT_MS > ToolChatRunner.ACTIVE_TIMEOUT_MS)
+  }
+
+  @Test
   fun virtualTimeoutIsReportedAsTimeout() = runTest {
     val mcp = MockWebServer()
     mcp.dispatcher = mcpDispatcher()

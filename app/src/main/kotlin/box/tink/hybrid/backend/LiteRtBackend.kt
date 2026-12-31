@@ -2,15 +2,22 @@ package box.tink.hybrid.backend
 
 import android.content.Context
 import com.google.ai.edge.litertlm.Backend
+import com.google.ai.edge.litertlm.Content
+import com.google.ai.edge.litertlm.Contents
 import com.google.ai.edge.litertlm.Conversation
 import com.google.ai.edge.litertlm.ConversationConfig
 import com.google.ai.edge.litertlm.Engine
 import com.google.ai.edge.litertlm.EngineConfig
 import com.google.ai.edge.litertlm.Message
+import com.google.ai.edge.litertlm.OpenApiTool
+import com.google.ai.edge.litertlm.ToolCall as LiteRtToolCall
+import com.google.ai.edge.litertlm.ToolException
+import com.google.ai.edge.litertlm.tool
 import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.sync.Mutex
@@ -20,7 +27,7 @@ import kotlinx.coroutines.withContext
 class LiteRtBackend(
   private val context: Context,
   private val modelPath: () -> String?,
-) : LlmBackend {
+) : LlmBackend, ToolCallingBackend {
   private val mutex = Mutex()
   private var engine: Engine? = null
   private var loadedPath: String? = null
@@ -39,6 +46,17 @@ class LiteRtBackend(
   @Volatile private var ownerTurn: Int = 0
 
   override fun streamChat(messages: List<ChatMessage>): Flow<ChatEvent> =
+    stream(messages, tools = null)
+
+  override fun streamChatWithTools(
+    messages: List<ChatMessage>,
+    tools: List<ToolDefinition>,
+  ): Flow<ChatEvent> = stream(messages, tools)
+
+  private fun stream(
+    messages: List<ChatMessage>,
+    tools: List<ToolDefinition>?,
+  ): Flow<ChatEvent> =
     flow {
         val path = modelPath()
         val present = !path.isNullOrBlank() && File(path).isFile
@@ -46,13 +64,22 @@ class LiteRtBackend(
           emit(it)
           return@flow
         }
-        if (messages.any { it.role == ChatRole.TOOL || it.toolCalls.isNotEmpty() }) {
+        val toolMode = tools != null
+        if (!toolMode && messages.any { it.isToolTurnMessage() }) {
           emit(ChatEvent.Error("On-Device unterstützt keine Tool-Nachrichten."))
           return@flow
         }
-        val lastUser = messages.lastOrNull { it.role == ChatRole.USER }
-        if (lastUser == null || lastUser.content.isBlank()) {
+        if (!toolMode) {
+          val lastUser = messages.lastOrNull { it.role == ChatRole.USER }
+          if (lastUser == null || lastUser.content.isBlank()) {
+            emit(ChatEvent.Error("Keine Nutzernachricht zum Senden."))
+            return@flow
+          }
+        } else if (messages.none { it.role == ChatRole.USER && it.content.isNotBlank() }) {
           emit(ChatEvent.Error("Keine Nutzernachricht zum Senden."))
+          return@flow
+        } else if (LiteRtToolMapping.conversationalTurns(messages).isEmpty()) {
+          emit(ChatEvent.Error("Keine Nachricht zum Senden."))
           return@flow
         }
         mutex.withLock {
@@ -66,35 +93,38 @@ class LiteRtBackend(
               )
             }
             conversation?.close()
-            val history = messages.dropLastWhile { it.role != ChatRole.USER }.dropLast(1)
-            val initial =
-              history.mapNotNull { msg ->
-                when (msg.role) {
-                  ChatRole.USER -> Message.user(msg.content)
-                  ChatRole.ASSISTANT -> Message.model(msg.content)
-                  ChatRole.SYSTEM, ChatRole.TOOL -> null
-                }
-              }
             val system =
               messages.filter { it.role == ChatRole.SYSTEM }.joinToString("\n") { it.content }
+            val (initial, next) =
+              if (toolMode) {
+                val turns = LiteRtToolMapping.conversationalTurns(messages)
+                turns.dropLast(1).map { toLiteRtMessage(it) } to toLiteRtMessage(turns.last())
+              } else {
+                val history = messages.dropLastWhile { it.role != ChatRole.USER }.dropLast(1)
+                val mapped =
+                  history.mapNotNull { msg ->
+                    when (msg.role) {
+                      ChatRole.USER -> Message.user(msg.content)
+                      ChatRole.ASSISTANT -> Message.model(msg.content)
+                      ChatRole.SYSTEM, ChatRole.TOOL -> null
+                    }
+                  }
+                mapped to Message.user(messages.last { it.role == ChatRole.USER }.content)
+              }
             val config =
               ConversationConfig(
                 systemInstruction =
                   if (system.isBlank()) null
                   else com.google.ai.edge.litertlm.Contents.of(system),
                 initialMessages = initial,
+                tools = tools.orEmpty().map { tool(manualTool(it)) },
+                automaticToolCalling = false,
               )
             val conv = engine!!.createConversation(config)
             conversation = conv
             activeConversation = conv
             activeGenerationId = generations.begin()
-            conv.sendMessageStream(lastUser.content).collect { message ->
-              if (message.finishReason == null) {
-                val text = message.toString()
-                if (text.isNotEmpty()) emit(ChatEvent.Token(text))
-              }
-            }
-            emit(ChatEvent.Completed("stop"))
+            emitGenerated(conv, next, toolMode)
           } catch (e: CancellationException) {
             try {
               conversation?.cancelProcess()
@@ -113,6 +143,66 @@ class LiteRtBackend(
         }
       }
       .flowOn(Dispatchers.IO)
+
+  private suspend fun FlowCollector<ChatEvent>.emitGenerated(
+    conv: Conversation,
+    next: Message,
+    toolMode: Boolean,
+  ) {
+    var pendingCalls = emptyList<ToolCall>()
+    conv.sendMessageStream(next).collect { message ->
+      if (toolMode && message.toolCalls.isNotEmpty()) {
+        pendingCalls =
+          LiteRtToolMapping.toAppCalls(message.toolCalls.map { it.name to it.arguments })
+      }
+      if (message.finishReason == null) {
+        val text = message.toString()
+        if (text.isNotEmpty()) emit(ChatEvent.Token(text))
+      }
+    }
+    if (toolMode && pendingCalls.isNotEmpty()) {
+      emit(ChatEvent.ToolCalls(calls = pendingCalls, finishReason = "tool_calls"))
+    } else {
+      emit(ChatEvent.Completed("stop"))
+    }
+  }
+
+  private fun manualTool(definition: ToolDefinition): OpenApiTool =
+    object : OpenApiTool {
+      override fun getToolDescriptionJsonString(): String =
+        LiteRtToolMapping.toolDescriptionJson(definition)
+
+      override fun execute(paramsJsonString: String): String {
+        throw ToolException("MCP-Tools werden erst nach Bestätigung ausgeführt.")
+      }
+    }
+
+  private fun toLiteRtMessage(message: ChatMessage): Message =
+    when (message.role) {
+      ChatRole.USER -> Message.user(message.content)
+      ChatRole.ASSISTANT ->
+        if (message.toolCalls.isEmpty()) {
+          Message.model(message.content)
+        } else {
+          Message.model(
+            Contents.of(message.content),
+            message.toolCalls.map {
+              LiteRtToolCall(it.name, LiteRtToolMapping.decodeArguments(it.arguments))
+            },
+            emptyMap(),
+          )
+        }
+      ChatRole.TOOL ->
+        Message.tool(
+          Contents.of(
+            Content.ToolResponse(
+              message.name.orEmpty(),
+              message.content,
+            ),
+          ),
+        )
+      ChatRole.SYSTEM -> Message.user(message.content)
+    }
 
   fun bindOwner(turn: Int) {
     ownerTurn = turn

@@ -668,6 +668,7 @@ class ChatViewModel(private val app: HybridApplication) : ViewModel() {
       ToolChatRunner(
         backend = app.snapshotToolBackend(settings),
         mcpClient = app.mcpClient,
+        timeoutMs = ToolChatRunner.timeoutMsFor(settings.selectedBackend),
       )
     val result =
       runner.run(
