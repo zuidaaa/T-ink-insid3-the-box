@@ -180,7 +180,7 @@ class GeminiBackend(
                       if (!tool.description.isNullOrBlank()) {
                         put("description", JsonPrimitive(tool.description))
                       }
-                      put("parameters", tool.parameters)
+                      put("parametersJsonSchema", tool.parameters)
                     },
                   )
                 }

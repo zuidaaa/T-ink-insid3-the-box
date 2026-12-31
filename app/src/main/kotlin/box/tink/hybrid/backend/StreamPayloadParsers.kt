@@ -212,8 +212,10 @@ class GeminiToolCallAccumulator {
       if (!piece.isNullOrEmpty()) text.append(piece)
       if (!signature.isNullOrBlank()) {
         textThoughtSignature = signature
-        if (piece.isNullOrEmpty() && calls.isNotEmpty() && calls.last().thoughtSignature.isNullOrBlank()) {
-          calls.last().thoughtSignature = signature
+        // Parallel Gemini calls carry the signature on the first functionCall.
+        // A late empty text part must not be copied onto a later unsigned call.
+        if (piece.isNullOrEmpty() && calls.isNotEmpty() && calls.first().thoughtSignature.isNullOrBlank()) {
+          calls.first().thoughtSignature = signature
         }
       }
     }
@@ -332,21 +334,21 @@ fun parseOllamaChunk(line: String): OllamaChunk {
  * with deterministic `call_<index>_<name>` values after the stream ends.
  */
 class OllamaToolCallAccumulator {
-  private data class Partial(
+  private class Partial(
     var id: String? = null,
     var name: String? = null,
     var arguments: String = "",
     var argsComplete: Boolean = false,
   )
 
-  private val byIndex = sortedMapOf<Int, Partial>()
+  private val calls = mutableListOf<Partial>()
   var finishReason: String? = null
     private set
   var sawDone: Boolean = false
     private set
 
   val hasToolCalls: Boolean
-    get() = byIndex.isNotEmpty()
+    get() = calls.isNotEmpty()
 
   fun accept(line: String): String {
     val root =
@@ -368,7 +370,7 @@ class OllamaToolCallAccumulator {
   }
 
   fun completedCalls(): List<ToolCall> =
-    byIndex.entries.map { (index, partial) ->
+    calls.mapIndexed { index, partial ->
       val name = partial.name.orEmpty()
       ToolCall(
         id = partial.id?.takeIf { it.isNotBlank() } ?: deterministicOllamaCallId(index, name),
@@ -385,7 +387,7 @@ class OllamaToolCallAccumulator {
     if ((reason == "length" || reason == "max_tokens") && hasToolCalls) {
       return "Tool-Aufruf wurde abgeschnitten (finish_reason: ${finishReason})."
     }
-    byIndex.values.forEach { partial ->
+    calls.forEach { partial ->
       if (partial.name.isNullOrBlank()) {
         return "Ungültiger Tool-Aufruf: Name fehlt."
       }
@@ -405,18 +407,20 @@ class OllamaToolCallAccumulator {
 
   private fun ingestToolCalls(toolCalls: JsonArray?) {
     toolCalls ?: return
+    val claimed = mutableSetOf<Partial>()
     toolCalls.forEachIndexed { fallbackIndex, element ->
       val obj = element as? JsonObject ?: return@forEachIndexed
       val function = obj["function"] as? JsonObject ?: obj
+      val id = (obj["id"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+      val name = (function["name"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
       val index =
         (obj["index"] as? JsonPrimitive)?.contentOrNull?.toIntOrNull()
           ?: (function["index"] as? JsonPrimitive)?.contentOrNull?.toIntOrNull()
           ?: fallbackIndex
-      val partial = byIndex.getOrPut(index) { Partial() }
-      (obj["id"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }?.let { partial.id = it }
-      (function["name"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }?.let {
-        partial.name = it
-      }
+      val partial = resolvePartial(id, name, index, claimed)
+      claimed += partial
+      if (!id.isNullOrBlank()) partial.id = id
+      if (!name.isNullOrBlank()) partial.name = name
       val argsElement = function["arguments"] ?: obj["arguments"]
       if (argsElement != null && argsElement !is JsonNull) {
         when (argsElement) {
@@ -445,6 +449,31 @@ class OllamaToolCallAccumulator {
         partial.argsComplete = true
       }
     }
+  }
+
+  private fun resolvePartial(
+    id: String?,
+    name: String?,
+    index: Int,
+    claimed: Set<Partial>,
+  ): Partial {
+    if (!id.isNullOrBlank()) {
+      calls.find { it.id == id && it !in claimed }?.let { return it }
+    }
+    val existing = calls.getOrNull(index)
+    if (existing != null && existing !in claimed && sameOllamaCall(existing, id, name)) {
+      return existing
+    }
+    calls.find { it !in claimed && !name.isNullOrBlank() && sameOllamaCall(it, id, name) }?.let {
+      return it
+    }
+    return Partial().also { calls += it }
+  }
+
+  private fun sameOllamaCall(existing: Partial, id: String?, name: String?): Boolean {
+    val sameId = id.isNullOrBlank() || existing.id.isNullOrBlank() || existing.id == id
+    val sameName = name.isNullOrBlank() || existing.name.isNullOrBlank() || existing.name == name
+    return sameId && sameName
   }
 
   private fun finishReasonOf(element: kotlinx.serialization.json.JsonElement?): String? {

@@ -22,6 +22,27 @@ class OllamaToolCallAccumulatorTest {
   }
 
   @Test
+  fun collidingZeroIndexesKeepDistinctCalls() {
+    val accumulator = OllamaToolCallAccumulator()
+    accumulator.accept(
+      """{"message":{"tool_calls":[{"function":{"index":0,"name":"search","arguments":{"q":"a"}}},{"function":{"index":0,"name":"lookup","arguments":{"q":"b"}}}]},"done":true}""",
+    )
+    assertNull(accumulator.malformedReason())
+    val calls = accumulator.completedCalls()
+    assertEquals(2, calls.size)
+    assertEquals("search", calls[0].name)
+    assertEquals("""{"q":"a"}""", calls[0].arguments)
+    assertEquals("lookup", calls[1].name)
+    assertEquals("""{"q":"b"}""", calls[1].arguments)
+    assertEquals("call_0_search", calls[0].id)
+    assertEquals("call_1_lookup", calls[1].id)
+    accumulator.accept(
+      """{"message":{"tool_calls":[{"function":{"index":0,"name":"search","arguments":{"q":"a"}}},{"function":{"index":0,"name":"lookup","arguments":{"q":"b"}}}]},"done":true}""",
+    )
+    assertEquals(2, accumulator.completedCalls().size)
+  }
+
+  @Test
   fun generatesDeterministicIdWhenOmitted() {
     val accumulator = OllamaToolCallAccumulator()
     accumulator.accept(

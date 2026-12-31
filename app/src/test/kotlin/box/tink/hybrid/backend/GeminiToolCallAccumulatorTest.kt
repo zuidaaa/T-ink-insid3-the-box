@@ -36,6 +36,21 @@ class GeminiToolCallAccumulatorTest {
   }
 
   @Test
+  fun lateSignatureStaysOnFirstParallelCall() {
+    val accumulator = GeminiToolCallAccumulator()
+    accumulator.accept(
+      """{"candidates":[{"content":{"parts":[{"functionCall":{"name":"search","args":{"q":"a"}}},{"functionCall":{"name":"lookup","args":{"q":"b"}}}]}}]}""",
+    )
+    accumulator.accept(
+      """{"candidates":[{"content":{"parts":[{"text":"","thoughtSignature":"sig-first"}]},"finishReason":"STOP"}]}""",
+    )
+    val calls = accumulator.completedCalls()
+    assertEquals(2, calls.size)
+    assertEquals("sig-first", calls[0].thoughtSignature)
+    assertNull(calls[1].thoughtSignature)
+  }
+
+  @Test
   fun rejectsTruncatedMaxTokens() {
     val accumulator = GeminiToolCallAccumulator()
     accumulator.accept(

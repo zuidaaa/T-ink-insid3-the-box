@@ -62,6 +62,41 @@ class GeminiBackendToolCallingTest {
       val declaration =
         body["tools"]!!.jsonArray.single().jsonObject["functionDeclarations"]!!.jsonArray.single().jsonObject
       assertEquals("search", declaration["name"]!!.jsonPrimitive.content)
+      assertTrue(declaration.containsKey("parametersJsonSchema"))
+      assertFalse(declaration.containsKey("parameters"))
+    } finally {
+      server.shutdown()
+    }
+  }
+
+  @Test
+  fun sendsMcpJsonSchemaKeysThroughParametersJsonSchema() = runTest {
+    val server = MockWebServer()
+    server.enqueue(sse("""data: {"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}""" + "\n\n"))
+    server.start()
+    try {
+      val schema =
+        json.parseToJsonElement(
+          """{"${"$"}schema":"https://json-schema.org/draft/2020-12/schema","type":"object","additionalProperties":false,"properties":{"q":{"anyOf":[{"type":"string"},{"type":"null"}]}}}""",
+        ).jsonObject
+      backend(server)
+        .streamChatWithTools(
+          listOf(ChatMessage(ChatRole.USER, "suche")),
+          listOf(ToolDefinition("search", "Find", schema)),
+        )
+        .toList()
+      val declaration =
+        json.parseToJsonElement(server.takeRequest().body.readUtf8())
+          .jsonObject["tools"]!!
+          .jsonArray.single()
+          .jsonObject["functionDeclarations"]!!
+          .jsonArray.single()
+          .jsonObject
+      val sent = declaration["parametersJsonSchema"]!!.jsonObject
+      assertEquals("object", sent["type"]!!.jsonPrimitive.content)
+      assertTrue(sent.containsKey("additionalProperties"))
+      assertTrue(sent.containsKey("\$schema"))
+      assertFalse(declaration.containsKey("parameters"))
     } finally {
       server.shutdown()
     }
