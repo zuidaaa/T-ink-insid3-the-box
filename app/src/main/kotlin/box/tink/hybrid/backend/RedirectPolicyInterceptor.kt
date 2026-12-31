@@ -22,8 +22,16 @@ class RedirectPolicyInterceptor : Interceptor {
     val url = request.url
     val originHost = request.header(ORIGIN_HEADER) ?: url.host
     val firstHop = RedirectHopTracker.consumeFirstHop()
-    RedirectHopPolicy.check(originHost, url.scheme, url.host, firstHop = firstHop)
-      ?.let { throw IOException(it) }
+    if (firstHop) {
+      RedirectHopTracker.recordFirstHopLocal(RedirectHopPolicy.isLocalHop(url.host))
+    }
+    RedirectHopPolicy.check(
+      originHost,
+      url.scheme,
+      url.host,
+      firstHop = firstHop,
+      firstHopWasLocal = RedirectHopTracker.firstHopWasLocal(),
+    )?.let { throw IOException(it) }
     val outbound =
       request.newBuilder()
         .removeHeader(ORIGIN_HEADER)
@@ -55,6 +63,7 @@ object RedirectHopPolicy {
     hopHost: String,
     resolve: (String) -> List<InetAddress> = LanHostPolicy::lookup,
     firstHop: Boolean = false,
+    firstHopWasLocal: Boolean = false,
   ): String? {
     // Cleartext stays limited to literal LAN hosts. A hostname that merely
     // resolves privately must not authorize HTTP, including on a later hop
@@ -64,14 +73,15 @@ object RedirectHopPolicy {
       return "Cleartext-HTTP ist nur für private LAN-Adressen, localhost oder .local erlaubt."
     }
     // The first hop is the host the user entered. A later hop may stay on that
-    // same host, including a relative redirect. A different local hop is blocked
-    // unless the origin itself is a literal LAN host. Origin stays classified by
-    // the literal first host so DNS changes cannot turn it local.
+    // same host only when the first hop already resolved locally. A public first
+    // hop must not follow the same name onto loopback or the LAN after DNS
+    // changes, including a redirect that only changes the port. A different
+    // local hop stays blocked unless the origin itself is a literal LAN host.
     if (
       !firstHop &&
         !LanHostPolicy.isLanHost(originHost) &&
-        !sameHost(originHost, hopHost) &&
-        isLocalHop(hopHost, resolve)
+        isLocalHop(hopHost, resolve) &&
+        !(firstHopWasLocal && sameHost(originHost, hopHost))
     ) {
       return LOCAL_REDIRECT
     }
@@ -97,21 +107,33 @@ object RedirectHopPolicy {
  * counter before redirects and retries, and closes it when the call finishes.
  */
 internal object RedirectHopTracker {
-  private val hops = ThreadLocal<Int>()
+  private class State {
+    var hops: Int = 0
+    var firstHopWasLocal: Boolean = false
+  }
+
+  private val state = ThreadLocal<State>()
 
   fun begin() {
-    hops.set(0)
+    state.set(State())
   }
 
   fun end() {
-    hops.remove()
+    state.remove()
   }
 
   fun consumeFirstHop(): Boolean {
-    val current = hops.get() ?: 0
-    hops.set(current + 1)
-    return current == 0
+    val current = state.get() ?: return true
+    val first = current.hops == 0
+    current.hops += 1
+    return first
   }
+
+  fun recordFirstHopLocal(local: Boolean) {
+    state.get()?.firstHopWasLocal = local
+  }
+
+  fun firstHopWasLocal(): Boolean = state.get()?.firstHopWasLocal == true
 }
 
 /** Records the first host so [RedirectPolicyInterceptor] can strip keys after a cross-host redirect. */

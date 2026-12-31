@@ -103,6 +103,20 @@ class RedirectHopPolicyTest {
         firstHop = true,
       ),
     )
+    // The interceptor records first-hop locality with its own lookup. The first
+    // answer is public, and the later hop sees the rebound local address.
+    flippingOrigin("attacker.example")
+    assertEquals(
+      RedirectHopPolicy.LOCAL_REDIRECT,
+      RedirectHopPolicy.check(
+        "attacker.example",
+        "https",
+        "attacker.example",
+        flippingOrigin,
+        firstHop = false,
+        firstHopWasLocal = false,
+      ),
+    )
     assertEquals(
       RedirectHopPolicy.LOCAL_REDIRECT,
       RedirectHopPolicy.check("attacker.example", "http", "127.0.0.1", flippingOrigin),
@@ -195,8 +209,28 @@ class RedirectHopPolicyTest {
       RedirectHopPolicy.LOCAL_REDIRECT,
       RedirectHopPolicy.check("nas.example", "https", "192.168.1.10", resolvesToLan),
     )
-    assertNull(RedirectHopPolicy.check("nas.example", "https", "nas.example", resolvesToLan))
-    assertNull(RedirectHopPolicy.check("nas.example", "https", "nas.example.", resolvesToLan))
+    assertNull(
+      RedirectHopPolicy.check(
+        "nas.example",
+        "https",
+        "nas.example",
+        resolvesToLan,
+        firstHopWasLocal = true,
+      ),
+    )
+    assertNull(
+      RedirectHopPolicy.check(
+        "nas.example",
+        "https",
+        "nas.example.",
+        resolvesToLan,
+        firstHopWasLocal = true,
+      ),
+    )
+    assertEquals(
+      RedirectHopPolicy.LOCAL_REDIRECT,
+      RedirectHopPolicy.check("nas.example", "https", "nas.example", resolvesToLan),
+    )
   }
 
   @Test

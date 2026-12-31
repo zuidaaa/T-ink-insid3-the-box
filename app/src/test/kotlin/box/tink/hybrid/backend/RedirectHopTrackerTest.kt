@@ -21,10 +21,25 @@ class RedirectHopTrackerTest {
   fun endingTheCallResetsTheHopCounter() {
     RedirectHopTracker.begin()
     RedirectHopTracker.consumeFirstHop()
+    RedirectHopTracker.recordFirstHopLocal(true)
     RedirectHopTracker.end()
     RedirectHopTracker.begin()
     try {
       assertTrue(RedirectHopTracker.consumeFirstHop())
+      assertFalse(RedirectHopTracker.firstHopWasLocal())
+    } finally {
+      RedirectHopTracker.end()
+    }
+  }
+
+  @Test
+  fun laterHopsRememberWhetherTheFirstHopWasLocal() {
+    RedirectHopTracker.begin()
+    try {
+      assertTrue(RedirectHopTracker.consumeFirstHop())
+      RedirectHopTracker.recordFirstHopLocal(true)
+      assertFalse(RedirectHopTracker.consumeFirstHop())
+      assertTrue(RedirectHopTracker.firstHopWasLocal())
     } finally {
       RedirectHopTracker.end()
     }
