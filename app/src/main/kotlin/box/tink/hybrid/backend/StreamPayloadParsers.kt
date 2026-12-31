@@ -339,6 +339,7 @@ class OllamaToolCallAccumulator {
     var name: String? = null,
     var arguments: String = "",
     var argsComplete: Boolean = false,
+    var index: Int? = null,
   )
 
   private val calls = mutableListOf<Partial>()
@@ -417,11 +418,13 @@ class OllamaToolCallAccumulator {
         (obj["index"] as? JsonPrimitive)?.contentOrNull?.toIntOrNull()
           ?: (function["index"] as? JsonPrimitive)?.contentOrNull?.toIntOrNull()
           ?: fallbackIndex
-      val partial = resolvePartial(id, name, index, claimed)
+      val argsElement = function["arguments"] ?: obj["arguments"]
+      val incomingCompleteArgs = completeArgumentsOrNull(argsElement)
+      val partial = resolvePartial(id, name, index, incomingCompleteArgs, claimed)
       claimed += partial
       if (!id.isNullOrBlank()) partial.id = id
       if (!name.isNullOrBlank()) partial.name = name
-      val argsElement = function["arguments"] ?: obj["arguments"]
+      if (partial.index == null) partial.index = index
       if (argsElement != null && argsElement !is JsonNull) {
         when (argsElement) {
           is JsonObject -> {
@@ -445,8 +448,8 @@ class OllamaToolCallAccumulator {
           else -> partial.arguments = argsElement.toString()
         }
       } else if (partial.arguments.isBlank()) {
-        partial.arguments = "{}"
-        partial.argsComplete = true
+        // Leave arguments incomplete until a later chunk supplies them.
+        partial.argsComplete = false
       }
     }
   }
@@ -455,19 +458,58 @@ class OllamaToolCallAccumulator {
     id: String?,
     name: String?,
     index: Int,
+    incomingCompleteArgs: String?,
     claimed: Set<Partial>,
   ): Partial {
     if (!id.isNullOrBlank()) {
       calls.find { it.id == id && it !in claimed }?.let { return it }
     }
-    val existing = calls.getOrNull(index)
-    if (existing != null && existing !in claimed && sameOllamaCall(existing, id, name)) {
-      return existing
+    calls
+      .find { existing ->
+        existing !in claimed &&
+          existing.index == index &&
+          sameOllamaCall(existing, id, name) &&
+          canMergeOllamaCall(existing, incomingCompleteArgs)
+      }
+      ?.let { return it }
+    if (!incomingCompleteArgs.isNullOrBlank()) {
+      calls
+        .find { existing ->
+          existing !in claimed &&
+            existing.argsComplete &&
+            existing.index == index &&
+            sameOllamaCall(existing, id, name) &&
+            existing.arguments.ifBlank { "{}" } == incomingCompleteArgs
+        }
+        ?.let { return it }
     }
-    calls.find { it !in claimed && !name.isNullOrBlank() && sameOllamaCall(it, id, name) }?.let {
-      return it
+    return Partial(index = index).also { calls += it }
+  }
+
+  private fun canMergeOllamaCall(existing: Partial, incomingCompleteArgs: String?): Boolean {
+    if (!existing.argsComplete) return true
+    if (incomingCompleteArgs.isNullOrBlank()) return true
+    return existing.arguments.ifBlank { "{}" } == incomingCompleteArgs
+  }
+
+  private fun completeArgumentsOrNull(argsElement: kotlinx.serialization.json.JsonElement?): String? {
+    if (argsElement == null || argsElement is JsonNull) return null
+    return when (argsElement) {
+      is JsonObject -> argsElement.toString()
+      is JsonPrimitive -> {
+        val raw = argsElement.contentOrNull.orEmpty()
+        if (raw.isBlank()) {
+          null
+        } else {
+          try {
+            if (json.parseToJsonElement(raw) is JsonObject) raw else null
+          } catch (_: Exception) {
+            null
+          }
+        }
+      }
+      else -> argsElement.toString()
     }
-    return Partial().also { calls += it }
   }
 
   private fun sameOllamaCall(existing: Partial, id: String?, name: String?): Boolean {

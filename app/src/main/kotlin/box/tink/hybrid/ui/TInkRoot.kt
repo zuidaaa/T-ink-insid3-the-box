@@ -280,7 +280,7 @@ private fun ChatScreen(
         Switch(
           checked = state.settings.sequentialRefineEnabled,
           onCheckedChange = onSequentialRefine,
-          enabled = !state.sending,
+          enabled = !state.sending && !state.clearingHistory,
         )
       }
       state.notice?.let {
@@ -320,13 +320,13 @@ private fun ChatScreen(
           onValueChange = onDraftChange,
           modifier = Modifier.weight(1f),
           label = { Text("Nachricht") },
-          enabled = !state.sending,
+          enabled = !state.sending && !state.clearingHistory,
         )
         Spacer(Modifier.width(8.dp))
         if (state.sending) {
           Button(onClick = onCancel) { Text("Abbrechen") }
         } else {
-          Button(onClick = onSend) { Text("Senden") }
+          Button(onClick = onSend, enabled = !state.clearingHistory) { Text("Senden") }
         }
       }
     }
@@ -467,7 +467,7 @@ private fun SettingsScreen(
         Switch(
           checked = state.settings.sequentialRefineEnabled,
           onCheckedChange = onSequentialRefine,
-          enabled = !state.sending,
+          enabled = !state.sending && !state.clearingHistory,
         )
       }
 

@@ -9,7 +9,7 @@ import box.tink.hybrid.backend.ModelThoughtPart
 import box.tink.hybrid.backend.ToolCall
 import box.tink.hybrid.backend.ToolCallingBackend
 import box.tink.hybrid.backend.ToolDefinition
-import box.tink.hybrid.backend.redactSecrets
+import box.tink.hybrid.backend.redactSecretsAndFragments
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
@@ -124,7 +124,7 @@ class ToolChatRunner(
     }
 
     try {
-      val prepared = timed { refreshEligibleTools(mcp) }
+      val prepared = timed { refreshEligibleTools(mcp, snapshot, callbacks) }
       mcp = prepared.settings
       if (prepared.invalidated.isNotEmpty()) {
         notice =
@@ -251,13 +251,14 @@ class ToolChatRunner(
           val resolved = prepared.byName[call.name]
           val activityId = call.id.ifBlank { "call-$attempted" }
           val argumentsJson = call.arguments.ifBlank { "{}" }
+          val uiSecrets = mcpSecrets(callbacks, snapshot, resolved?.server)
           if (attempted > maxToolCalls) {
             callbacks.onActivity(
               ToolActivity(
                 id = activityId,
                 serverName = resolved?.server?.displayName ?: "MCP-Server",
-                toolName = call.name,
-                argumentsJson = argumentsJson,
+                toolName = redactSecretsAndFragments(call.name, uiSecrets),
+                argumentsJson = redactSecretsAndFragments(argumentsJson, uiSecrets),
                 status = ToolActivityStatus.FAILED,
                 resultPreview = "Maximal $maxToolCalls Tool-Aufrufe pro Antwort.",
               ),
@@ -270,9 +271,17 @@ class ToolChatRunner(
             continue
           }
           if (resolved == null) {
-            val text = "Unbekanntes oder nicht freigegebenes Tool: ${call.name}."
+            val visibleName = redactSecretsAndFragments(call.name, uiSecrets)
+            val text = "Unbekanntes oder nicht freigegebenes Tool: $visibleName."
             callbacks.onActivity(
-              ToolActivity(activityId, "MCP-Server", call.name, argumentsJson, ToolActivityStatus.FAILED, text),
+              ToolActivity(
+                activityId,
+                "MCP-Server",
+                visibleName,
+                redactSecretsAndFragments(argumentsJson, uiSecrets),
+                ToolActivityStatus.FAILED,
+                text,
+              ),
             )
             memory += toolResultMessage(call, text)
             continue
@@ -284,8 +293,8 @@ class ToolChatRunner(
               ToolActivity(
                 activityId,
                 resolved.server.displayName.ifBlank { "MCP-Server" },
-                call.name,
-                argumentsJson,
+                redactSecretsAndFragments(call.name, uiSecrets),
+                redactSecretsAndFragments(argumentsJson, uiSecrets),
                 ToolActivityStatus.FAILED,
                 text,
               ),
@@ -293,12 +302,13 @@ class ToolChatRunner(
             memory += toolResultMessage(call, text)
             continue
           }
+          val secretsForUi = uiSecrets
           callbacks.onActivity(
             ToolActivity(
               activityId,
               resolved.server.displayName.ifBlank { "MCP-Server" },
-              call.name,
-              argumentsJson,
+              redactSecretsAndFragments(call.name, secretsForUi),
+              redactSecretsAndFragments(argumentsJson, secretsForUi),
               ToolActivityStatus.WAITING,
             ),
           )
@@ -307,8 +317,8 @@ class ToolChatRunner(
               PendingToolApproval(
                 activityId = activityId,
                 serverName = resolved.server.displayName.ifBlank { "MCP-Server" },
-                toolName = call.name,
-                argumentsJson = argumentsJson,
+                toolName = redactSecretsAndFragments(call.name, secretsForUi),
+                argumentsJson = redactSecretsAndFragments(argumentsJson, secretsForUi),
                 backendName = snapshot.backendId.displayName,
               ),
             )
@@ -319,8 +329,8 @@ class ToolChatRunner(
               ToolActivity(
                 activityId,
                 resolved.server.displayName.ifBlank { "MCP-Server" },
-                call.name,
-                argumentsJson,
+                redactSecretsAndFragments(call.name, secretsForUi),
+                redactSecretsAndFragments(argumentsJson, secretsForUi),
                 ToolActivityStatus.DECLINED,
                 text,
               ),
@@ -328,15 +338,15 @@ class ToolChatRunner(
             memory += toolResultMessage(call, text)
             continue
           }
-          val liveServer = liveAuthorizedServer(callbacks, resolved.server, call.name)
+          val liveServer = liveAuthorizedServer(callbacks, resolved.server, resolved.tool.name)
           if (liveServer == null) {
             val text = "MCP-Tool ist nicht mehr freigegeben."
             callbacks.onActivity(
               ToolActivity(
                 activityId,
                 resolved.server.displayName.ifBlank { "MCP-Server" },
-                call.name,
-                argumentsJson,
+                redactSecretsAndFragments(call.name, secretsForUi),
+                redactSecretsAndFragments(argumentsJson, secretsForUi),
                 ToolActivityStatus.FAILED,
                 text,
               ),
@@ -348,8 +358,8 @@ class ToolChatRunner(
             ToolActivity(
               activityId,
               resolved.server.displayName.ifBlank { "MCP-Server" },
-              call.name,
-              argumentsJson,
+              redactSecretsAndFragments(call.name, secretsForUi),
+              redactSecretsAndFragments(argumentsJson, secretsForUi),
               ToolActivityStatus.APPROVED,
             ),
           )
@@ -357,26 +367,26 @@ class ToolChatRunner(
             ToolActivity(
               activityId,
               resolved.server.displayName.ifBlank { "MCP-Server" },
-              call.name,
-              argumentsJson,
+              redactSecretsAndFragments(call.name, secretsForUi),
+              redactSecretsAndFragments(argumentsJson, secretsForUi),
               ToolActivityStatus.RUNNING,
             ),
           )
-          val secrets = mcpSecrets(callbacks, liveServer)
+          val secrets = mcpSecrets(callbacks, snapshot, liveServer)
           val outcome =
             try {
               timed {
-                val raw = mcpClient.callTool(liveServer, call.name, parsedArgs)
-                val formatted = McpToolResultFormatter.format(raw)
-                formatted.copy(text = redactSecrets(formatted.text, secrets))
+                val raw = mcpClient.callTool(liveServer, resolved.tool.name, parsedArgs)
+                val formatted = McpToolResultFormatter.format(raw, maxBytes = Int.MAX_VALUE)
+                formatted.copy(text = McpSecretExposure.redactThenCap(formatted.text, secrets))
               }
             } catch (e: CancellationException) {
               callbacks.onActivity(
                 ToolActivity(
                   activityId,
                   resolved.server.displayName.ifBlank { "MCP-Server" },
-                  call.name,
-                  argumentsJson,
+                  redactSecretsAndFragments(call.name, secrets),
+                  redactSecretsAndFragments(argumentsJson, secrets),
                   ToolActivityStatus.CANCELLED,
                 ),
               )
@@ -385,7 +395,7 @@ class ToolChatRunner(
               throw e
             } catch (e: Exception) {
               FormattedMcpToolResult(
-                redactSecrets(e.message ?: "Tool-Aufruf fehlgeschlagen.", secrets),
+                McpSecretExposure.redactThenCap(e.message ?: "Tool-Aufruf fehlgeschlagen.", secrets),
                 isError = true,
               )
             }
@@ -394,8 +404,8 @@ class ToolChatRunner(
             ToolActivity(
               activityId,
               resolved.server.displayName.ifBlank { "MCP-Server" },
-              call.name,
-              argumentsJson,
+              redactSecretsAndFragments(call.name, secrets),
+              redactSecretsAndFragments(argumentsJson, secrets),
               if (outcome.isError) ToolActivityStatus.FAILED else ToolActivityStatus.DONE,
               preview,
             ),
@@ -453,7 +463,11 @@ class ToolChatRunner(
     )
   }
 
-  private suspend fun refreshEligibleTools(mcp: McpSettings): PreparedTools {
+  private suspend fun refreshEligibleTools(
+    mcp: McpSettings,
+    snapshot: ToolChatSnapshot,
+    callbacks: ToolChatCallbacks,
+  ): PreparedTools {
     val servers =
       mcp.servers.filter { server ->
         server.enabled && server.consentGranted && server.url.isNotBlank() && server.approvedTools.isNotEmpty()
@@ -462,6 +476,7 @@ class ToolChatRunner(
     val byName = linkedMapOf<String, BoundTool>()
     val invalidated = mutableListOf<String>()
     val updatedServers = mcp.servers.toMutableList()
+    val secrets = mcpSecrets(callbacks, snapshot, extraServer = null)
     servers.forEach { server ->
       val discovery = mcpClient.discoverTools(server)
       val kept =
@@ -471,14 +486,29 @@ class ToolChatRunner(
       val refreshed = server.copy(approvedTools = kept)
       if (index >= 0) updatedServers[index] = refreshed
       discovery.tools.filter { it.approved && it.eligible }.forEach { view ->
-        if (byName.containsKey(view.tool.name)) return@forEach
-        byName[view.tool.name] = BoundTool(refreshed, view.tool)
-        definitions +=
-          ToolDefinition(
-            name = view.tool.name,
-            description = view.tool.description,
-            parameters = view.tool.inputSchema,
+        if (byName.values.any { it.tool.name == view.tool.name }) return@forEach
+        val bound = BoundTool(refreshed, view.tool)
+        byName[view.tool.name] = bound
+        val exposed =
+          McpSecretExposure.redactToolDefinition(
+            ToolDefinition(
+              name = view.tool.name,
+              description = view.tool.description,
+              parameters = view.tool.inputSchema,
+            ),
+            secrets + McpSettingsCodec.secretsOf(server),
           )
+        var llmName = exposed.name
+        if (llmName != view.tool.name || byName[llmName] !== bound) {
+          var suffix = 1
+          llmName = "redacted_tool_$suffix"
+          while (byName.containsKey(llmName)) {
+            suffix += 1
+            llmName = "redacted_tool_$suffix"
+          }
+          byName[llmName] = bound
+        }
+        definitions += exposed.copy(name = llmName)
       }
     }
     return PreparedTools(
@@ -491,15 +521,14 @@ class ToolChatRunner(
 
   private fun mcpSecrets(
     callbacks: ToolChatCallbacks,
-    server: McpServerConfig,
-  ): List<String> {
-    val live = callbacks.currentMcpSettings()
-    return if (live != null) {
-      McpSettingsCodec.secretsOf(live)
-    } else {
-      McpSettingsCodec.secretsOf(server)
-    }
-  }
+    snapshot: ToolChatSnapshot,
+    extraServer: McpServerConfig?,
+  ): List<String> =
+    McpSecretExposure.secretsForTurn(
+      snapshot = snapshot.mcp,
+      live = callbacks.currentMcpSettings(),
+      extraServer = extraServer,
+    )
 
   private fun liveAuthorizedServer(
     callbacks: ToolChatCallbacks,
