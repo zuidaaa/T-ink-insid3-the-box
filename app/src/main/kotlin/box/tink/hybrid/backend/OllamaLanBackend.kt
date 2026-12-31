@@ -1,6 +1,7 @@
 package box.tink.hybrid.backend
 
 import java.io.IOException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
@@ -18,6 +19,7 @@ class OllamaLanBackend(
   private val model: () -> String,
   private val network: NetworkChecker,
   private val client: OkHttpClient,
+  private val lanClient: OkHttpClient = client,
 ) : LlmBackend {
   override fun streamChat(messages: List<ChatMessage>): Flow<ChatEvent> = flow {
     val rawHost = host()
@@ -28,16 +30,11 @@ class OllamaLanBackend(
       return@flow
     }
     val endpoint = (resolved as LanHostResult.Ok).endpoint
-    BackendPreconditions.ollama(
-        rawHost,
-        modelName,
-        network.isOnline(),
-        LanHostPolicy.isLoopback(endpoint.host),
-      )
-      ?.let {
-        emit(it)
-        return@flow
-      }
+    val local = LanHostPolicy.isLanHost(endpoint.host)
+    BackendPreconditions.ollama(rawHost, modelName, network.isOnline(), local)?.let {
+      emit(it)
+      return@flow
+    }
     val payload =
       buildJsonObject {
         put("model", JsonPrimitive(modelName))
@@ -73,7 +70,7 @@ class OllamaLanBackend(
         .build()
     val ndjson = NdjsonParser()
     try {
-      client.streamLines(request).collect { line ->
+      httpClient(endpoint).streamLines(request).collect { line ->
         ndjson.accept(line + "\n").forEach { jsonLine ->
           val chunk = parseOllamaChunk(jsonLine)
           if (!chunk.error.isNullOrBlank()) {
@@ -90,7 +87,10 @@ class OllamaLanBackend(
         if (chunk.text.isNotEmpty()) emit(ChatEvent.Token(chunk.text))
       }
       emit(ChatEvent.Completed("stop"))
+    } catch (e: CancellationException) {
+      throw e
     } catch (e: Exception) {
+      rethrowIfCancelled(e)
       emit(ChatEvent.Error(e.message ?: "Ollama-Fehler"))
     }
   }
@@ -102,12 +102,12 @@ class OllamaLanBackend(
         return@withContext Result.failure(IllegalArgumentException(resolved.reason))
       }
       val endpoint = (resolved as LanHostResult.Ok).endpoint
-      if (!network.isOnline() && !LanHostPolicy.isLoopback(endpoint.host)) {
+      if (!network.isOnline() && !LanHostPolicy.isLanHost(endpoint.host)) {
         return@withContext Result.failure(IOException(BackendPreconditions.MISSING_NETWORK))
       }
-      val tags = get("${endpoint.baseUrl}/api/tags")
+      val tags = get(endpoint, "${endpoint.baseUrl}/api/tags")
       if (tags.isSuccess) return@withContext tags
-      get("${endpoint.baseUrl}/api/version")
+      get(endpoint, "${endpoint.baseUrl}/api/version")
     }
 
   suspend fun listModels(): Result<List<String>> =
@@ -117,12 +117,19 @@ class OllamaLanBackend(
         return@withContext Result.failure(IllegalArgumentException(resolved.reason))
       }
       val endpoint = (resolved as LanHostResult.Ok).endpoint
-      get("${endpoint.baseUrl}/api/tags").map { parseOllamaModelNames(it) }
+      get(endpoint, "${endpoint.baseUrl}/api/tags").map { parseOllamaModelNames(it) }
     }
 
-  private fun get(url: String): Result<String> {
+  private fun httpClient(endpoint: ResolvedLanEndpoint): OkHttpClient =
+    if (LanHostPolicy.isLanHost(endpoint.host) && !LanHostPolicy.isLoopback(endpoint.host)) {
+      lanClient
+    } else {
+      client
+    }
+
+  private fun get(endpoint: ResolvedLanEndpoint, url: String): Result<String> {
     return try {
-      client.newCall(Request.Builder().url(url).get().build()).execute().use { response ->
+      httpClient(endpoint).newCall(Request.Builder().url(url).get().build()).execute().use { response ->
         val body = response.body?.string().orEmpty()
         if (!response.isSuccessful) {
           Result.failure(IOException("HTTP ${response.code}: ${body.take(200)}"))

@@ -7,6 +7,8 @@ import java.io.File
 import java.io.IOException
 import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
@@ -34,13 +36,13 @@ class ModelStore(
     get() = File(context.filesDir, "models").apply { mkdirs() }
 
   fun currentModel(): StoredModel? {
-    val files = dir.listFiles { file -> file.isFile && file.name.endsWith(".litertlm") }.orEmpty()
+    val files = dir.listFiles { file -> file.isFile && ModelFiles.isModelFile(file.name) }.orEmpty()
     val file = files.maxByOrNull { it.lastModified() } ?: return null
     return StoredModel(file, file.length())
   }
 
   fun listModels(): List<StoredModel> =
-    dir.listFiles { file -> file.isFile && file.name.endsWith(".litertlm") }
+    dir.listFiles { file -> file.isFile && ModelFiles.isModelFile(file.name) }
       .orEmpty()
       .map { StoredModel(it, it.length()) }
       .sortedByDescending { it.file.lastModified() }
@@ -48,15 +50,23 @@ class ModelStore(
   suspend fun importFromUri(uri: Uri): StoredModel =
     withContext(Dispatchers.IO) {
       val name = queryDisplayName(uri) ?: "imported.litertlm"
-      if (!name.endsWith(".litertlm", ignoreCase = true)) {
+      if (!ModelFiles.isModelFile(name)) {
         throw IOException("Bitte eine .litertlm-Datei wählen.")
       }
-      val target = File(dir, sanitize(name))
-      context.contentResolver.openInputStream(uri).use { input ->
-        if (input == null) throw IOException("Datei konnte nicht gelesen werden.")
-        target.outputStream().use { output -> input.copyTo(output) }
+      val target = File(dir, ModelFiles.sanitize(name))
+      val partial = File(dir, "${target.name}.part")
+      try {
+        context.contentResolver.openInputStream(uri).use { input ->
+          if (input == null) throw IOException("Datei konnte nicht gelesen werden.")
+          partial.outputStream().use { output -> input.copyTo(output) }
+        }
+        if (partial.length() <= 0L) throw IOException("Die gewählte Datei ist leer.")
+        ModelFiles.replace(partial, target)
+        StoredModel(target, target.length())
+      } catch (error: Exception) {
+        partial.delete()
+        throw error
       }
-      StoredModel(target, target.length())
     }
 
   fun download(url: String): Flow<DownloadProgress> =
@@ -66,35 +76,48 @@ class ModelStore(
           throw IOException("Downloads sind nur über HTTPS erlaubt.")
         }
         val request = Request.Builder().url(trimmed).get().build()
-        client.newCall(request).execute().use { response ->
-          if (!response.isSuccessful) {
-            throw IOException("Download fehlgeschlagen: HTTP ${response.code}")
+        val call = client.newCall(request)
+        val cancelHandle =
+          coroutineContext[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) call.cancel()
           }
-          val body = response.body ?: throw IOException("Leerer Download.")
-          val total = body.contentLength().takeIf { it > 0 }
-          val fileName = fileNameFromUrl(trimmed)
-          val partial = File(dir, "$fileName.part")
-          val target = File(dir, fileName)
-          body.byteStream().use { input ->
-            partial.outputStream().use { output ->
-              val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
-              var readTotal = 0L
-              while (true) {
-                coroutineContext.ensureActive()
-                val read = input.read(buffer)
-                if (read < 0) break
-                output.write(buffer, 0, read)
-                readTotal += read
-                emit(DownloadProgress.Running(readTotal, total))
+        val fileName = ModelFiles.fileNameFromUrl(trimmed)
+        val partial = File(dir, "$fileName.part")
+        val target = File(dir, fileName)
+        try {
+          call.execute().use { response ->
+            if (!response.request.url.isHttps) {
+              throw IOException("Download wurde auf eine unverschlüsselte Adresse umgeleitet.")
+            }
+            if (!response.isSuccessful) {
+              throw IOException("Download fehlgeschlagen: HTTP ${response.code}")
+            }
+            val body = response.body ?: throw IOException("Leerer Download.")
+            val total = body.contentLength().takeIf { it > 0 }
+            body.byteStream().use { input ->
+              partial.outputStream().use { output ->
+                val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                var readTotal = 0L
+                while (true) {
+                  currentCoroutineContext().ensureActive()
+                  val read = input.read(buffer)
+                  if (read < 0) break
+                  output.write(buffer, 0, read)
+                  readTotal += read
+                  emit(DownloadProgress.Running(readTotal, total))
+                }
               }
             }
+            if (partial.length() <= 0L) throw IOException("Leerer Download.")
+            ModelFiles.replace(partial, target)
+            emit(DownloadProgress.Finished(StoredModel(target, target.length())))
           }
-          if (target.exists()) target.delete()
-          if (!partial.renameTo(target)) {
-            partial.copyTo(target, overwrite = true)
-            partial.delete()
-          }
-          emit(DownloadProgress.Finished(StoredModel(target, target.length())))
+        } catch (error: Exception) {
+          partial.delete()
+          currentCoroutineContext().ensureActive()
+          throw error
+        } finally {
+          cancelHandle?.dispose()
         }
       }
       .flowOn(Dispatchers.IO)
@@ -118,14 +141,6 @@ class ModelStore(
         }
       }
     return uri.lastPathSegment
-  }
-
-  private fun sanitize(name: String): String =
-    name.substringAfterLast('/').replace(Regex("[^A-Za-z0-9._-]"), "_")
-
-  private fun fileNameFromUrl(url: String): String {
-    val last = url.substringAfterLast('/').substringBefore('?')
-    return if (last.endsWith(".litertlm")) sanitize(last) else "model.litertlm"
   }
 
   companion object {

@@ -8,6 +8,7 @@ import com.google.ai.edge.litertlm.Engine
 import com.google.ai.edge.litertlm.EngineConfig
 import com.google.ai.edge.litertlm.Message
 import java.io.File
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
@@ -83,7 +84,10 @@ class LiteRtBackend(
               }
             }
             emit(ChatEvent.Completed("stop"))
+          } catch (e: CancellationException) {
+            throw e
           } catch (e: Exception) {
+            rethrowIfCancelled(e)
             emit(ChatEvent.Error(e.message ?: "LiteRT-LM-Fehler"))
           } finally {
             activeConversation = null
@@ -146,7 +150,16 @@ class LiteRtBackend(
           cacheDir = cacheDir,
         ),
       )
-    created.initialize()
-    return created
+    try {
+      created.initialize()
+      return created
+    } catch (error: Throwable) {
+      try {
+        created.close()
+      } catch (_: Exception) {
+        // The initialize failure is the one the caller needs.
+      }
+      throw error
+    }
   }
 }

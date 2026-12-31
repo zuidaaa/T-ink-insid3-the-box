@@ -59,7 +59,7 @@ Ohne Kabel: APK auf das Gerät kopieren und über den Dateimanager installieren 
 3. **Gemini:** API-Key eintragen. Der Key wird als Header `x-goog-api-key` gesendet.
 4. **OpenAI-kompatibel:** Base-URL, Key und Modellname eintragen.
 
-Fehlt Netz, Key, Modell oder LAN-Host, erscheint die Fehlermeldung. Die App wechselt nicht selbst auf Gemini oder den OpenAI-Endpoint.
+Fehlt Netz, Key, Modell oder LAN-Host, erscheint die Fehlermeldung. Die App wechselt nicht selbst auf Gemini oder den OpenAI-Endpoint. Ollama und ein OpenAI-kompatibler Server im LAN brauchen kein Internet. Cleartext und Weiterleitungen werden auf jedem Hop erneut geprüft. Ein öffentlicher HTTPS-Host darf nicht auf localhost oder das LAN umleiten.
 
 ## Manueller Gerätetest
 

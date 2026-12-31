@@ -32,6 +32,9 @@ interface MessageDao {
   @Query("UPDATE messages SET content = :content WHERE id = :id")
   suspend fun updateContent(id: String, content: String)
 
+  @Query("DELETE FROM messages WHERE id = :id")
+  suspend fun deleteById(id: String)
+
   @Query("DELETE FROM messages")
   suspend fun clear()
 }

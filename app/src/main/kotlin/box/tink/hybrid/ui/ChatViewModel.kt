@@ -33,6 +33,7 @@ data class ChatUiState(
   val messages: List<UiMessage> = emptyList(),
   val draft: String = "",
   val sending: Boolean = false,
+  val downloading: Boolean = false,
   val error: String? = null,
   val notice: String? = null,
   val settings: AppSettings = AppSettings(),
@@ -57,6 +58,7 @@ class ChatViewModel(private val app: HybridApplication) : ViewModel() {
 
   private var sendJob: Job? = null
   private var downloadJob: Job? = null
+  private var sendGeneration = 0
 
   init {
     viewModelScope.launch {
@@ -87,6 +89,8 @@ class ChatViewModel(private val app: HybridApplication) : ViewModel() {
     if (text.isEmpty() || _state.value.sending) return
     val settings = app.settingsStore.load()
     persist(settings)
+    val generation = ++sendGeneration
+    _state.update { it.copy(draft = "", sending = true, error = null, notice = null) }
     sendJob =
       viewModelScope.launch {
         val userId = UUID.randomUUID().toString()
@@ -104,11 +108,12 @@ class ChatViewModel(private val app: HybridApplication) : ViewModel() {
             now + 1,
           ),
         )
-        _state.update { it.copy(draft = "", sending = true, error = null, notice = null) }
         val history =
-          app.database.messages().getAll().filter { it.id != assistantId }.map {
-            ChatMessage(ChatRole.valueOf(it.role), it.content)
-          }
+          ChatHistory.forRequest(
+            app.database.messages().getAll()
+              .filter { it.id != assistantId }
+              .map { ChatMessage(ChatRole.valueOf(it.role), it.content) },
+          )
         val assembled = StringBuilder()
         try {
           app.router.streamChat(settings.selectedBackend, history).collect { event ->
@@ -122,26 +127,34 @@ class ChatViewModel(private val app: HybridApplication) : ViewModel() {
               is ChatEvent.Error -> {
                 _state.update { it.copy(error = event.message) }
                 if (assembled.isEmpty()) {
-                  app.database.messages().updateContent(assistantId, "Fehler: ${event.message}")
+                  app.database.messages().deleteById(assistantId)
                 }
               }
             }
           }
-        } catch (e: CancellationException) {
-          app.liteRtBackend.cancel()
           if (assembled.isEmpty()) {
-            app.database.messages().updateContent(assistantId, "(abgebrochen)")
+            app.database.messages().deleteById(assistantId)
+          }
+        } catch (e: CancellationException) {
+          if (assembled.isEmpty()) {
+            app.database.messages().deleteById(assistantId)
           }
           throw e
         } catch (e: Exception) {
           _state.update { it.copy(error = e.message ?: "Unbekannter Fehler") }
+          if (assembled.isEmpty()) {
+            app.database.messages().deleteById(assistantId)
+          }
         } finally {
-          _state.update { it.copy(sending = false) }
+          if (generation == sendGeneration) {
+            _state.update { it.copy(sending = false) }
+          }
         }
       }
   }
 
   fun cancel() {
+    sendGeneration++
     app.liteRtBackend.cancel()
     sendJob?.cancel()
     sendJob = null
@@ -153,10 +166,12 @@ class ChatViewModel(private val app: HybridApplication) : ViewModel() {
   }
 
   fun requestImport() {
+    if (refuseWhileBusy()) return
     _state.update { it.copy(showSizeWarning = SizeWarningAction.Import) }
   }
 
   fun requestDownload() {
+    if (refuseWhileBusy()) return
     val url = _state.value.settings.downloadUrl.ifBlank { ModelStore.DEFAULT_DOWNLOAD_URL }
     _state.update { it.copy(showSizeWarning = SizeWarningAction.Download(url)) }
   }
@@ -182,12 +197,15 @@ class ChatViewModel(private val app: HybridApplication) : ViewModel() {
   }
 
   fun importUri(uri: android.net.Uri) {
+    if (refuseWhileBusy()) return
     viewModelScope.launch {
       try {
         app.liteRtBackend.unload()
         app.modelStore.importFromUri(uri)
         refreshModels()
         _state.update { it.copy(error = null, notice = "Modell importiert.") }
+      } catch (e: CancellationException) {
+        throw e
       } catch (e: Exception) {
         _state.update { it.copy(error = e.message ?: "Import fehlgeschlagen.") }
       }
@@ -195,6 +213,7 @@ class ChatViewModel(private val app: HybridApplication) : ViewModel() {
   }
 
   fun deleteModels() {
+    if (refuseWhileBusy()) return
     viewModelScope.launch {
       app.liteRtBackend.unload()
       app.modelStore.deleteAll()
@@ -236,10 +255,26 @@ class ChatViewModel(private val app: HybridApplication) : ViewModel() {
     }
   }
 
+  private fun refuseWhileBusy(): Boolean {
+    if (_state.value.sending) {
+      _state.update { it.copy(error = "Bitte die laufende Antwort zuerst abbrechen.") }
+      return true
+    }
+    if (_state.value.downloading) {
+      _state.update { it.copy(error = "Bitte warten, bis der Download fertig ist.") }
+      return true
+    }
+    return false
+  }
+
   private fun startDownload(url: String) {
-    downloadJob?.cancel()
+    if (refuseWhileBusy()) return
+    val previous = downloadJob
+    previous?.cancel()
+    _state.update { it.copy(downloading = true, downloadBytes = 0L, error = null) }
     downloadJob =
       viewModelScope.launch {
+        previous?.join()
         try {
           app.liteRtBackend.unload()
           app.modelStore.download(url).collect { progress ->
@@ -272,6 +307,8 @@ class ChatViewModel(private val app: HybridApplication) : ViewModel() {
               error = e.message ?: "Download fehlgeschlagen.",
             )
           }
+        } finally {
+          _state.update { it.copy(downloading = false, downloadBytes = null, downloadTotal = null) }
         }
       }
   }

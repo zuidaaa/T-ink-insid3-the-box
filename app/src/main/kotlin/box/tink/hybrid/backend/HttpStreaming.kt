@@ -1,11 +1,15 @@
 package box.tink.hybrid.backend
 
 import java.io.IOException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.runBlocking
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.OkHttpClient
@@ -36,8 +40,12 @@ fun OkHttpClient.streamLines(request: Request): Flow<String> =
               try {
                 while (!source.exhausted()) {
                   val line = source.readUtf8Line() ?: break
-                  trySend(line)
+                  // Block the OkHttp thread until the collector accepts the line.
+                  // trySend would drop SSE/NDJSON lines once the default buffer fills.
+                  runBlocking { send(line) }
                 }
+                close()
+              } catch (e: CancellationException) {
                 close()
               } catch (e: Exception) {
                 close(e)
@@ -56,4 +64,10 @@ fun redactSecrets(text: String, secrets: List<String>): String {
     out = out.replace(secret, "***")
   }
   return out
+}
+
+/** User cancel and coroutine cancellation must not become a chat error. */
+suspend fun rethrowIfCancelled(error: Exception) {
+  if (error is CancellationException) throw error
+  currentCoroutineContext().ensureActive()
 }

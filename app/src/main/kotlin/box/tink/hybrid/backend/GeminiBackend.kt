@@ -1,5 +1,6 @@
 package box.tink.hybrid.backend
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.serialization.json.JsonArray
@@ -45,7 +46,10 @@ class GeminiBackend(
         parseGeminiDelta(payload)?.let { emit(ChatEvent.Token(it)) }
       }
       emit(ChatEvent.Completed("stop"))
+    } catch (e: CancellationException) {
+      throw e
     } catch (e: Exception) {
+      rethrowIfCancelled(e)
       emit(ChatEvent.Error(redactSecrets(e.message ?: "Gemini-Fehler", listOf(key))))
     }
   }
