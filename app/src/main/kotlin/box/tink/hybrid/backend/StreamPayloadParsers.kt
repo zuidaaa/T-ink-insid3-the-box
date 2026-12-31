@@ -420,7 +420,8 @@ class OllamaToolCallAccumulator {
           ?: fallbackIndex
       val argsElement = function["arguments"] ?: obj["arguments"]
       val incomingCompleteArgs = completeArgumentsOrNull(argsElement)
-      val partial = resolvePartial(id, name, index, incomingCompleteArgs, claimed)
+      val incomingHasArgumentPayload = argsElement != null && argsElement !is JsonNull
+      val partial = resolvePartial(id, name, index, incomingCompleteArgs, incomingHasArgumentPayload, claimed)
       claimed += partial
       if (!id.isNullOrBlank()) partial.id = id
       if (!name.isNullOrBlank()) partial.name = name
@@ -459,6 +460,7 @@ class OllamaToolCallAccumulator {
     name: String?,
     index: Int,
     incomingCompleteArgs: String?,
+    incomingHasArgumentPayload: Boolean,
     claimed: Set<Partial>,
   ): Partial {
     if (!id.isNullOrBlank()) {
@@ -469,7 +471,7 @@ class OllamaToolCallAccumulator {
         existing !in claimed &&
           existing.index == index &&
           sameOllamaCall(existing, id, name) &&
-          canMergeOllamaCall(existing, incomingCompleteArgs)
+          canMergeOllamaCall(existing, name, incomingCompleteArgs, incomingHasArgumentPayload)
       }
       ?.let { return it }
     if (!incomingCompleteArgs.isNullOrBlank()) {
@@ -486,8 +488,23 @@ class OllamaToolCallAccumulator {
     return Partial(index = index).also { calls += it }
   }
 
-  private fun canMergeOllamaCall(existing: Partial, incomingCompleteArgs: String?): Boolean {
-    if (!existing.argsComplete) return true
+  private fun canMergeOllamaCall(
+    existing: Partial,
+    incomingName: String?,
+    incomingCompleteArgs: String?,
+    incomingHasArgumentPayload: Boolean,
+  ): Boolean {
+    if (!existing.argsComplete) {
+      val waitingForFirstArguments = existing.arguments.isBlank()
+      val incomingIsCompleteNewCall =
+        !incomingName.isNullOrBlank() && incomingHasArgumentPayload && !incomingCompleteArgs.isNullOrBlank()
+      // A later complete same-name call is a new invocation, not arguments for a
+      // name-only placeholder. Continuations still merge when they only add fragments.
+      if (waitingForFirstArguments && incomingIsCompleteNewCall) {
+        return false
+      }
+      return true
+    }
     if (incomingCompleteArgs.isNullOrBlank()) return true
     return existing.arguments.ifBlank { "{}" } == incomingCompleteArgs
   }

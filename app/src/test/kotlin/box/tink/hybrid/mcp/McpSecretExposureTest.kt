@@ -1,6 +1,7 @@
 package box.tink.hybrid.mcp
 
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
@@ -56,6 +57,32 @@ class McpSecretExposureTest {
     val redacted = McpSecretExposure.redactJson(schema, listOf("short-secret", "short-secret-extra")).jsonObject
     assertEquals(2, redacted.size)
     assertFalse(redacted.toString().contains("short-secret"))
+  }
+
+  @Test
+  fun requiredListFollowsUniquifiedRedactedPropertyKeys() {
+    val schema =
+      json.parseToJsonElement(
+        """{"type":"object","properties":{"short-secret":{"type":"string"},"short-secret-extra":{"type":"number"}},"required":["short-secret","short-secret-extra"]}""",
+      ).jsonObject
+    val redacted = McpSecretExposure.redactJson(schema, listOf("short-secret", "short-secret-extra")).jsonObject
+    val propertyKeys = redacted["properties"]!!.jsonObject.keys
+    val required = redacted["required"]!!.jsonArray.map { it.jsonPrimitive.content }
+    assertEquals(propertyKeys.toList(), required)
+    assertEquals(2, required.toSet().size)
+    assertFalse(required.any { it.contains("short-secret") })
+  }
+
+  @Test
+  fun dependentRequiredKeysStayDistinctWhenPropertiesAreMissing() {
+    val schema =
+      json.parseToJsonElement(
+        """{"type":"object","dependentRequired":{"short-secret":["q"],"short-secret-extra":["r"]}}""",
+      ).jsonObject
+    val redacted = McpSecretExposure.redactJson(schema, listOf("short-secret", "short-secret-extra")).jsonObject
+    val dependent = redacted["dependentRequired"]!!.jsonObject
+    assertEquals(2, dependent.size)
+    assertFalse(dependent.toString().contains("short-secret"))
   }
 
   @Test

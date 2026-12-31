@@ -95,18 +95,36 @@ class OllamaToolCallAccumulatorTest {
   }
 
   @Test
-  fun laterChunkCanSupplyArgumentsForTheSameCall() {
+  fun argumentFragmentsStillMergeIntoTheSameCall() {
     val accumulator = OllamaToolCallAccumulator()
     accumulator.accept(
-      """{"message":{"tool_calls":[{"function":{"index":0,"name":"search"}}]},"done":false}""",
+      """{"message":{"tool_calls":[{"function":{"index":0,"name":"search","arguments":"{\"q\":"}}]},"done":false}""",
     )
     accumulator.accept(
-      """{"message":{"tool_calls":[{"function":{"index":0,"name":"search","arguments":{"q":"box"}}}]},"done":true}""",
+      """{"message":{"tool_calls":[{"function":{"index":0,"arguments":"\"box\"}"}}]},"done":true}""",
     )
     assertNull(accumulator.malformedReason())
     val call = accumulator.completedCalls().single()
     assertEquals("search", call.name)
     assertEquals("""{"q":"box"}""", call.arguments)
+  }
+
+  @Test
+  fun distinctLaterSameNameCallIsNotMergedIntoUnfinishedCall() {
+    val accumulator = OllamaToolCallAccumulator()
+    accumulator.accept(
+      """{"message":{"tool_calls":[{"function":{"index":0,"name":"search"}}]},"done":false}""",
+    )
+    accumulator.accept(
+      """{"message":{"tool_calls":[{"function":{"index":0,"name":"search","arguments":{"q":"b"}}}]},"done":true}""",
+    )
+    assertNull(accumulator.malformedReason())
+    val calls = accumulator.completedCalls()
+    assertEquals(2, calls.size)
+    assertEquals("search", calls[0].name)
+    assertEquals("{}", calls[0].arguments)
+    assertEquals("search", calls[1].name)
+    assertEquals("""{"q":"b"}""", calls[1].arguments)
   }
 
   @Test
