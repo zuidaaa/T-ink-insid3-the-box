@@ -12,14 +12,26 @@ import okhttp3.Response
  *
  * The origin host travels in a request header that this interceptor removes
  * before the request leaves the device. Redirected requests keep the header
- * because OkHttp copies headers onto the next hop.
+ * because OkHttp copies headers onto the next hop. The first hop is counted for
+ * the current call so a retry or copied header cannot mark a later hop as the
+ * user-entered origin.
  */
 class RedirectPolicyInterceptor : Interceptor {
   override fun intercept(chain: Interceptor.Chain): Response {
     val request = chain.request()
     val url = request.url
     val originHost = request.header(ORIGIN_HEADER) ?: url.host
-    RedirectHopPolicy.check(originHost, url.scheme, url.host)?.let { throw IOException(it) }
+    val firstHop = RedirectHopTracker.consumeFirstHop()
+    if (firstHop) {
+      RedirectHopTracker.recordFirstHopLocal(RedirectHopPolicy.isExclusivelyLocalHop(url.host))
+    }
+    RedirectHopPolicy.check(
+      originHost,
+      url.scheme,
+      url.host,
+      firstHop = firstHop,
+      firstHopWasLocal = RedirectHopTracker.firstHopWasLocal(),
+    )?.let { throw IOException(it) }
     val outbound =
       request.newBuilder()
         .removeHeader(ORIGIN_HEADER)
@@ -50,6 +62,8 @@ object RedirectHopPolicy {
     hopScheme: String,
     hopHost: String,
     resolve: (String) -> List<InetAddress> = LanHostPolicy::lookup,
+    firstHop: Boolean = false,
+    firstHopWasLocal: Boolean = false,
   ): String? {
     // Cleartext stays limited to literal LAN hosts. A hostname that merely
     // resolves privately must not authorize HTTP, including on a later hop
@@ -58,9 +72,19 @@ object RedirectHopPolicy {
     if (!hopScheme.equals("https", ignoreCase = true) && !hopLiteralLan) {
       return "Cleartext-HTTP ist nur für private LAN-Adressen, localhost oder .local erlaubt."
     }
-    // Origin stays classified by the literal first host. Re-resolving it on a
-    // later hop would let a public name turn local after DNS changes.
-    if (!LanHostPolicy.isLanHost(originHost) && isLocalHop(hopHost, resolve)) {
+    // The first hop is the host the user entered. A later hop may stay on that
+    // same host only when every first-hop address was local. A mixed public and
+    // private answer can connect publicly, so it must not unlock a later local
+    // hop. A public first hop must not follow the same name onto loopback or
+    // the LAN after DNS changes, including a redirect that only changes the
+    // port. A different local hop stays blocked unless the origin itself is a
+    // literal LAN host.
+    if (
+      !firstHop &&
+        !LanHostPolicy.isLanHost(originHost) &&
+        isLocalHop(hopHost, resolve) &&
+        !(firstHopWasLocal && sameHost(originHost, hopHost))
+    ) {
       return LOCAL_REDIRECT
     }
     return null
@@ -75,6 +99,54 @@ object RedirectHopPolicy {
     if (normalized.isEmpty() || LanHostPolicy.isIpLiteral(normalized)) return false
     return resolve(normalized).any { LanHostPolicy.isLocalAddress(it) }
   }
+
+  internal fun isExclusivelyLocalHop(
+    host: String,
+    resolve: (String) -> List<InetAddress> = LanHostPolicy::lookup,
+  ): Boolean {
+    if (LanHostPolicy.isLanHost(host)) return true
+    val normalized = LanHostPolicy.normalizeHost(host)
+    if (normalized.isEmpty() || LanHostPolicy.isIpLiteral(normalized)) return false
+    val addresses = resolve(normalized)
+    return addresses.isNotEmpty() && addresses.all { LanHostPolicy.isLocalAddress(it) }
+  }
+
+  private fun sameHost(left: String, right: String): Boolean =
+    LanHostPolicy.normalizeHost(left).equals(LanHostPolicy.normalizeHost(right), ignoreCase = true)
+}
+
+/**
+ * Counts network hops for one OkHttp call. [OriginHostInterceptor] opens the
+ * counter before redirects and retries, and closes it when the call finishes.
+ */
+internal object RedirectHopTracker {
+  private class State {
+    var hops: Int = 0
+    var firstHopWasLocal: Boolean = false
+  }
+
+  private val state = ThreadLocal<State>()
+
+  fun begin() {
+    state.set(State())
+  }
+
+  fun end() {
+    state.remove()
+  }
+
+  fun consumeFirstHop(): Boolean {
+    val current = state.get() ?: return true
+    val first = current.hops == 0
+    current.hops += 1
+    return first
+  }
+
+  fun recordFirstHopLocal(local: Boolean) {
+    state.get()?.firstHopWasLocal = local
+  }
+
+  fun firstHopWasLocal(): Boolean = state.get()?.firstHopWasLocal == true
 }
 
 /** Records the first host so [RedirectPolicyInterceptor] can strip keys after a cross-host redirect. */
@@ -89,6 +161,11 @@ class OriginHostInterceptor : Interceptor {
       } else {
         request
       }
-    return chain.proceed(tagged)
+    RedirectHopTracker.begin()
+    try {
+      return chain.proceed(tagged)
+    } finally {
+      RedirectHopTracker.end()
+    }
   }
 }
