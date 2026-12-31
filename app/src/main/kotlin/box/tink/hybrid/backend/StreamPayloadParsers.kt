@@ -150,9 +150,167 @@ fun parseGeminiDelta(payload: String): String? {
   val parts = content["parts"] as? JsonArray ?: return null
   val text =
     parts.mapNotNull { part ->
-      (part as? JsonObject)?.get("text")?.jsonPrimitive?.contentOrNull
+      val obj = part as? JsonObject ?: return@mapNotNull null
+      if (isGeminiThoughtPart(obj)) return@mapNotNull null
+      (obj["text"] as? JsonPrimitive)?.contentOrNull
     }.joinToString("")
   return text.takeIf { it.isNotEmpty() }
+}
+
+/**
+ * Assembles streamed Gemini `candidates[0].content.parts[]` for text,
+ * `functionCall`, thought parts, and `thoughtSignature` values.
+ */
+class GeminiToolCallAccumulator {
+  private data class PartialCall(
+    var id: String? = null,
+    var name: String? = null,
+    var arguments: String = "{}",
+    var thoughtSignature: String? = null,
+    var argsComplete: Boolean = false,
+  )
+
+  private val calls = mutableListOf<PartialCall>()
+  private val thoughtParts = mutableListOf<ModelThoughtPart>()
+  var finishReason: String? = null
+    private set
+  var textThoughtSignature: String? = null
+    private set
+
+  val hasToolCalls: Boolean
+    get() = calls.isNotEmpty()
+
+  val collectedThoughtParts: List<ModelThoughtPart>
+    get() = thoughtParts.toList()
+
+  fun accept(payload: String): String? {
+    requireNoProviderError(payload)
+    val root =
+      try {
+        json.parseToJsonElement(payload).jsonObject
+      } catch (_: Exception) {
+        return null
+      }
+    val first = (root["candidates"] as? JsonArray)?.firstOrNull() as? JsonObject ?: return null
+    finishReasonOf(first["finishReason"] ?: first["finish_reason"])?.let { finishReason = it }
+    val parts = (first["content"] as? JsonObject)?.get("parts") as? JsonArray ?: return null
+    val text = StringBuilder()
+    parts.forEach { element ->
+      val part = element as? JsonObject ?: return@forEach
+      val signature = thoughtSignatureOf(part)
+      if (isGeminiThoughtPart(part)) {
+        val thoughtText = (part["text"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+        thoughtParts += ModelThoughtPart(thoughtText, signature)
+        return@forEach
+      }
+      val functionCall = part["functionCall"] as? JsonObject ?: part["function_call"] as? JsonObject
+      if (functionCall != null) {
+        ingestFunctionCall(functionCall, signature)
+        return@forEach
+      }
+      val piece = (part["text"] as? JsonPrimitive)?.contentOrNull
+      if (!piece.isNullOrEmpty()) text.append(piece)
+      if (!signature.isNullOrBlank()) {
+        textThoughtSignature = signature
+        // Parallel Gemini calls carry the signature on the first functionCall.
+        // A late empty text part must not be copied onto a later unsigned call.
+        if (piece.isNullOrEmpty() && calls.isNotEmpty() && calls.first().thoughtSignature.isNullOrBlank()) {
+          calls.first().thoughtSignature = signature
+        }
+      }
+    }
+    return text.toString().takeIf { it.isNotEmpty() }
+  }
+
+  fun completedCalls(): List<ToolCall> =
+    calls.mapIndexed { index, partial ->
+      ToolCall(
+        id = partial.id?.takeIf { it.isNotBlank() } ?: "call_$index",
+        name = partial.name.orEmpty(),
+        arguments = partial.arguments.ifBlank { "{}" },
+        thoughtSignature = partial.thoughtSignature,
+      )
+    }
+
+  fun malformedReason(): String? {
+    val reason = finishReason?.uppercase()
+    if ((reason == "MAX_TOKENS" || reason == "LENGTH") && hasToolCalls) {
+      return "Tool-Aufruf wurde abgeschnitten (finish_reason: ${finishReason})."
+    }
+    calls.forEach { partial ->
+      if (partial.name.isNullOrBlank()) {
+        return "Ungültiger Tool-Aufruf: Name fehlt."
+      }
+      if (!partial.argsComplete) {
+        return "Ungültiger Tool-Aufruf: Argumente sind unvollständig."
+      }
+      val parsed =
+        try {
+          json.parseToJsonElement(partial.arguments.ifBlank { "{}" })
+        } catch (_: Exception) {
+          return "Ungültiger Tool-Aufruf: Argumente sind kein JSON."
+        }
+      if (parsed !is JsonObject) {
+        return "Ungültiger Tool-Aufruf: Argumente müssen ein JSON-Objekt sein."
+      }
+    }
+    return null
+  }
+
+  private fun ingestFunctionCall(functionCall: JsonObject, signature: String?) {
+    val id = (functionCall["id"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+    val name = (functionCall["name"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+    val existing =
+      calls.lastOrNull()?.takeIf { partial ->
+        val sameId = !id.isNullOrBlank() && partial.id == id
+        val open = partial.name.isNullOrBlank() || !partial.argsComplete
+        sameId || (id.isNullOrBlank() && open && (name == null || partial.name == null || partial.name == name))
+      }
+    val partial = existing ?: PartialCall().also { calls += it }
+    if (!id.isNullOrBlank()) partial.id = id
+    if (!name.isNullOrBlank()) partial.name = name
+    if (!signature.isNullOrBlank()) partial.thoughtSignature = signature
+    val argsElement = functionCall["args"] ?: functionCall["arguments"]
+    if (argsElement != null && argsElement !is JsonNull) {
+      when (argsElement) {
+        is JsonObject -> {
+          partial.arguments = argsElement.toString()
+          partial.argsComplete = true
+        }
+        is JsonPrimitive -> {
+          val raw = argsElement.contentOrNull.orEmpty()
+          partial.arguments = raw.ifBlank { "{}" }
+          partial.argsComplete =
+            try {
+              json.parseToJsonElement(partial.arguments) is JsonObject
+            } catch (_: Exception) {
+              false
+            }
+        }
+        else -> {
+          partial.arguments = argsElement.toString()
+          partial.argsComplete = false
+        }
+      }
+    } else if (existing == null) {
+      partial.arguments = "{}"
+      partial.argsComplete = true
+    }
+  }
+
+  private fun finishReasonOf(element: kotlinx.serialization.json.JsonElement?): String? {
+    if (element == null || element is JsonNull) return null
+    return (element as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() && it != "null" }
+  }
+}
+
+internal fun thoughtSignatureOf(part: JsonObject): String? =
+  (part["thoughtSignature"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+    ?: (part["thought_signature"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+
+internal fun isGeminiThoughtPart(part: JsonObject): Boolean {
+  val thought = part["thought"]
+  return thought?.toString() == "true" || (thought as? JsonPrimitive)?.content == "true"
 }
 
 data class OllamaChunk(
@@ -169,6 +327,164 @@ fun parseOllamaChunk(line: String): OllamaChunk {
   val done = (root["done"] as? JsonPrimitive)?.content == "true" ||
     root["done"]?.toString() == "true"
   return OllamaChunk(text = text, done = done, error = error)
+}
+
+/**
+ * Assembles Ollama NDJSON `message.tool_calls[]`. Missing call IDs are filled
+ * with deterministic `call_<index>_<name>` values after the stream ends.
+ */
+class OllamaToolCallAccumulator {
+  private class Partial(
+    var id: String? = null,
+    var name: String? = null,
+    var arguments: String = "",
+    var argsComplete: Boolean = false,
+  )
+
+  private val calls = mutableListOf<Partial>()
+  var finishReason: String? = null
+    private set
+  var sawDone: Boolean = false
+    private set
+
+  val hasToolCalls: Boolean
+    get() = calls.isNotEmpty()
+
+  fun accept(line: String): String {
+    val root =
+      try {
+        json.parseToJsonElement(line).jsonObject
+      } catch (_: Exception) {
+        return ""
+      }
+    val error = (root["error"] as? JsonPrimitive)?.contentOrNull
+    if (!error.isNullOrBlank()) {
+      throw IOException(error)
+    }
+    val done = (root["done"] as? JsonPrimitive)?.content == "true" || root["done"]?.toString() == "true"
+    if (done) sawDone = true
+    finishReasonOf(root["done_reason"] ?: root["doneReason"])?.let { finishReason = it }
+    val message = root["message"] as? JsonObject
+    ingestToolCalls(message?.get("tool_calls") as? JsonArray ?: message?.get("toolCalls") as? JsonArray)
+    return (message?.get("content") as? JsonPrimitive)?.contentOrNull.orEmpty()
+  }
+
+  fun completedCalls(): List<ToolCall> =
+    calls.mapIndexed { index, partial ->
+      val name = partial.name.orEmpty()
+      ToolCall(
+        id = partial.id?.takeIf { it.isNotBlank() } ?: deterministicOllamaCallId(index, name),
+        name = name,
+        arguments = partial.arguments.ifBlank { "{}" },
+      )
+    }
+
+  fun malformedReason(): String? {
+    if (!sawDone && hasToolCalls) {
+      return "Tool-Aufruf wurde abgeschnitten: Stream endete ohne Abschluss."
+    }
+    val reason = finishReason?.lowercase()
+    if ((reason == "length" || reason == "max_tokens") && hasToolCalls) {
+      return "Tool-Aufruf wurde abgeschnitten (finish_reason: ${finishReason})."
+    }
+    calls.forEach { partial ->
+      if (partial.name.isNullOrBlank()) {
+        return "Ungültiger Tool-Aufruf: Name fehlt."
+      }
+      val arguments = partial.arguments.ifBlank { "{}" }
+      val parsed =
+        try {
+          json.parseToJsonElement(arguments)
+        } catch (_: Exception) {
+          return "Ungültiger Tool-Aufruf: Argumente sind kein JSON."
+        }
+      if (parsed !is JsonObject) {
+        return "Ungültiger Tool-Aufruf: Argumente müssen ein JSON-Objekt sein."
+      }
+    }
+    return null
+  }
+
+  private fun ingestToolCalls(toolCalls: JsonArray?) {
+    toolCalls ?: return
+    val claimed = mutableSetOf<Partial>()
+    toolCalls.forEachIndexed { fallbackIndex, element ->
+      val obj = element as? JsonObject ?: return@forEachIndexed
+      val function = obj["function"] as? JsonObject ?: obj
+      val id = (obj["id"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+      val name = (function["name"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+      val index =
+        (obj["index"] as? JsonPrimitive)?.contentOrNull?.toIntOrNull()
+          ?: (function["index"] as? JsonPrimitive)?.contentOrNull?.toIntOrNull()
+          ?: fallbackIndex
+      val partial = resolvePartial(id, name, index, claimed)
+      claimed += partial
+      if (!id.isNullOrBlank()) partial.id = id
+      if (!name.isNullOrBlank()) partial.name = name
+      val argsElement = function["arguments"] ?: obj["arguments"]
+      if (argsElement != null && argsElement !is JsonNull) {
+        when (argsElement) {
+          is JsonObject -> {
+            partial.arguments = argsElement.toString()
+            partial.argsComplete = true
+          }
+          is JsonPrimitive -> {
+            val fragment = argsElement.contentOrNull.orEmpty()
+            if (partial.argsComplete && partial.arguments.isNotBlank() && fragment.startsWith("{")) {
+              partial.arguments = fragment
+            } else {
+              partial.arguments += fragment
+            }
+            partial.argsComplete =
+              try {
+                json.parseToJsonElement(partial.arguments.ifBlank { "{}" }) is JsonObject
+              } catch (_: Exception) {
+                false
+              }
+          }
+          else -> partial.arguments = argsElement.toString()
+        }
+      } else if (partial.arguments.isBlank()) {
+        partial.arguments = "{}"
+        partial.argsComplete = true
+      }
+    }
+  }
+
+  private fun resolvePartial(
+    id: String?,
+    name: String?,
+    index: Int,
+    claimed: Set<Partial>,
+  ): Partial {
+    if (!id.isNullOrBlank()) {
+      calls.find { it.id == id && it !in claimed }?.let { return it }
+    }
+    val existing = calls.getOrNull(index)
+    if (existing != null && existing !in claimed && sameOllamaCall(existing, id, name)) {
+      return existing
+    }
+    calls.find { it !in claimed && !name.isNullOrBlank() && sameOllamaCall(it, id, name) }?.let {
+      return it
+    }
+    return Partial().also { calls += it }
+  }
+
+  private fun sameOllamaCall(existing: Partial, id: String?, name: String?): Boolean {
+    val sameId = id.isNullOrBlank() || existing.id.isNullOrBlank() || existing.id == id
+    val sameName = name.isNullOrBlank() || existing.name.isNullOrBlank() || existing.name == name
+    return sameId && sameName
+  }
+
+  private fun finishReasonOf(element: kotlinx.serialization.json.JsonElement?): String? {
+    if (element == null || element is JsonNull) return null
+    return (element as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() && it != "null" }
+  }
+}
+
+internal fun deterministicOllamaCallId(index: Int, name: String): String {
+  val safe = name.ifBlank { "tool" }.replace(Regex("[^A-Za-z0-9_-]"), "_")
+  return "call_${index}_$safe"
 }
 
 fun parseOllamaModelNames(body: String): List<String> {

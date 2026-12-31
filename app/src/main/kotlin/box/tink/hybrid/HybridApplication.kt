@@ -34,6 +34,8 @@ class HybridApplication : Application() {
     private set
   lateinit var ollamaBackend: OllamaLanBackend
     private set
+  lateinit var geminiBackend: GeminiBackend
+    private set
   lateinit var openAiBackend: OpenAiCompatBackend
     private set
   lateinit var router: BackendRouter
@@ -85,7 +87,7 @@ class HybridApplication : Application() {
         client = client,
         lanClient = lanClient,
       )
-    val gemini =
+    geminiBackend =
       GeminiBackend(
         apiKey = { settingsStore.load().geminiApiKey },
         network = network,
@@ -105,7 +107,7 @@ class HybridApplication : Application() {
         mapOf(
           BackendId.ON_DEVICE to liteRtBackend,
           BackendId.OLLAMA_LAN to ollamaBackend,
-          BackendId.GEMINI to gemini,
+          BackendId.GEMINI to geminiBackend,
           BackendId.OPENAI_COMPAT to openAiBackend,
         ),
       )
@@ -120,6 +122,26 @@ class HybridApplication : Application() {
       client = httpClient,
       lanClient = lanHttpClient,
     )
+
+  fun snapshotToolBackend(settings: box.tink.hybrid.data.AppSettings): box.tink.hybrid.backend.LlmBackend =
+    when (settings.selectedBackend) {
+      BackendId.OPENAI_COMPAT -> snapshotOpenAiBackend(settings)
+      BackendId.GEMINI ->
+        GeminiBackend(
+          apiKey = { settings.geminiApiKey },
+          network = networkChecker,
+          client = httpClient,
+        )
+      BackendId.OLLAMA_LAN ->
+        OllamaLanBackend(
+          host = { settings.ollamaHost },
+          model = { settings.ollamaModel },
+          network = networkChecker,
+          client = httpClient,
+          lanClient = lanHttpClient,
+        )
+      BackendId.ON_DEVICE -> liteRtBackend
+    }
 
   private fun baseClient(): OkHttpClient =
     OkHttpClient.Builder()

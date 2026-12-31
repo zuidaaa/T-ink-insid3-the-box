@@ -124,6 +124,38 @@ class McpSettingsCodecTest {
   }
 
   @Test
+  fun pairingKeysAreDistinctPerBackend() {
+    val openai =
+      McpSettingsCodec.pairingKeyFor(
+        backend = box.tink.hybrid.backend.BackendId.OPENAI_COMPAT,
+        openAiBaseUrl = "https://api.example",
+        openAiModel = "model",
+        ollamaHost = "192.168.0.10",
+        ollamaModel = "llama",
+      )
+    val gemini =
+      McpSettingsCodec.pairingKeyFor(
+        backend = box.tink.hybrid.backend.BackendId.GEMINI,
+        openAiBaseUrl = "https://api.example",
+        openAiModel = "model",
+        ollamaHost = "192.168.0.10",
+        ollamaModel = "llama",
+      )
+    val ollama =
+      McpSettingsCodec.pairingKeyFor(
+        backend = box.tink.hybrid.backend.BackendId.OLLAMA_LAN,
+        openAiBaseUrl = "https://api.example",
+        openAiModel = "model",
+        ollamaHost = "192.168.0.10",
+        ollamaModel = "llama",
+      )
+    assertEquals("OPENAI_COMPAT|https://api.example|model", openai)
+    assertTrue(gemini.startsWith("GEMINI|"))
+    assertTrue(ollama.startsWith("OLLAMA_LAN|"))
+    assertTrue(setOf(openai, gemini, ollama).size == 3)
+  }
+
+  @Test
   fun appSettingsKeysStaySeparateFromMcpPayload() {
     val encoded = McpSettingsCodec.encode(McpSettings(servers = listOf(McpServerConfig(id = "a"))))
     assertTrue(encoded.contains("\"servers\""))

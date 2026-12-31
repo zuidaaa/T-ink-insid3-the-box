@@ -82,6 +82,35 @@ class BackendRouterTest {
   }
 
   @Test
+  fun geminiAndOllamaToolBackendsStayPinned() = runTest {
+    val gemini = RecordingToolBackend("gemini")
+    val ollama = RecordingToolBackend("lan")
+    val openai = RecordingToolBackend("openai")
+    val router =
+      BackendRouter(
+        mapOf(
+          BackendId.GEMINI to gemini,
+          BackendId.OLLAMA_LAN to ollama,
+          BackendId.OPENAI_COMPAT to openai,
+        ),
+      )
+
+    val geminiEvents =
+      router.streamChatWithTools(BackendId.GEMINI, listOf(user("hi")), emptyList()).toList()
+    assertEquals(listOf(ChatEvent.Token("gemini"), ChatEvent.Completed("stop")), geminiEvents)
+    assertEquals(1, gemini.toolCalls)
+    assertEquals(0, ollama.toolCalls)
+    assertEquals(0, openai.toolCalls)
+
+    val ollamaEvents =
+      router.streamChatWithTools(BackendId.OLLAMA_LAN, listOf(user("hi")), emptyList()).toList()
+    assertEquals(listOf(ChatEvent.Token("lan"), ChatEvent.Completed("stop")), ollamaEvents)
+    assertEquals(1, ollama.toolCalls)
+    assertEquals(1, gemini.toolCalls)
+    assertEquals(0, openai.toolCalls)
+  }
+
+  @Test
   fun doesNotFallBackWhenLanFails() = runTest {
     val ollama = FailingBackend("Ollama-Host fehlt")
     val gemini = RecordingBackend("gemini")

@@ -5,9 +5,11 @@ import box.tink.hybrid.backend.ChatEvent
 import box.tink.hybrid.backend.ChatMessage
 import box.tink.hybrid.backend.ChatRole
 import box.tink.hybrid.backend.LlmBackend
+import box.tink.hybrid.backend.ModelThoughtPart
 import box.tink.hybrid.backend.ToolCall
 import box.tink.hybrid.backend.ToolCallingBackend
 import box.tink.hybrid.backend.ToolDefinition
+import box.tink.hybrid.backend.redactSecrets
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
@@ -163,6 +165,8 @@ class ToolChatRunner(
         val assembled = StringBuilder()
         var toolCalls: List<ToolCall>? = null
         var finishReason: String? = null
+        var thoughtSignature: String? = null
+        var thoughtParts: List<ModelThoughtPart> = emptyList()
         var streamError: String? = null
         timed {
           val flow =
@@ -181,6 +185,8 @@ class ToolChatRunner(
               is ChatEvent.ToolCalls -> {
                 toolCalls = event.calls
                 finishReason = event.finishReason
+                thoughtSignature = event.thoughtSignature
+                thoughtParts = event.thoughtParts
               }
               is ChatEvent.Completed -> finishReason = event.finishReason
               is ChatEvent.Error -> streamError = event.message
@@ -236,6 +242,8 @@ class ToolChatRunner(
             role = ChatRole.ASSISTANT,
             content = assembled.toString(),
             toolCalls = calls,
+            thoughtSignature = thoughtSignature,
+            thoughtParts = thoughtParts,
           )
         for (call in calls) {
           currentCoroutineContext().ensureActive()
@@ -354,11 +362,13 @@ class ToolChatRunner(
               ToolActivityStatus.RUNNING,
             ),
           )
+          val secrets = mcpSecrets(callbacks, liveServer)
           val outcome =
             try {
               timed {
                 val raw = mcpClient.callTool(liveServer, call.name, parsedArgs)
-                McpToolResultFormatter.format(raw)
+                val formatted = McpToolResultFormatter.format(raw)
+                formatted.copy(text = redactSecrets(formatted.text, secrets))
               }
             } catch (e: CancellationException) {
               callbacks.onActivity(
@@ -374,7 +384,10 @@ class ToolChatRunner(
             } catch (e: ToolChatTimeoutException) {
               throw e
             } catch (e: Exception) {
-              FormattedMcpToolResult(e.message ?: "Tool-Aufruf fehlgeschlagen.", isError = true)
+              FormattedMcpToolResult(
+                redactSecrets(e.message ?: "Tool-Aufruf fehlgeschlagen.", secrets),
+                isError = true,
+              )
             }
           val preview = outcome.text.take(240)
           callbacks.onActivity(
@@ -474,6 +487,18 @@ class ToolChatRunner(
       byName = byName,
       invalidated = invalidated.distinct(),
     )
+  }
+
+  private fun mcpSecrets(
+    callbacks: ToolChatCallbacks,
+    server: McpServerConfig,
+  ): List<String> {
+    val live = callbacks.currentMcpSettings()
+    return if (live != null) {
+      McpSettingsCodec.secretsOf(live)
+    } else {
+      McpSettingsCodec.secretsOf(server)
+    }
   }
 
   private fun liveAuthorizedServer(

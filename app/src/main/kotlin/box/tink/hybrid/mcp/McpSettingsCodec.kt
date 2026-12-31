@@ -1,5 +1,6 @@
 package box.tink.hybrid.mcp
 
+import box.tink.hybrid.backend.BackendId
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -61,6 +62,22 @@ object McpSettingsCodec {
 
   fun pairingKey(backend: String, baseUrl: String, model: String): String =
     "$backend|${baseUrl.trim()}|${model.trim()}"
+
+  fun pairingKeyFor(
+    backend: BackendId,
+    openAiBaseUrl: String,
+    openAiModel: String,
+    ollamaHost: String,
+    ollamaModel: String,
+    geminiBaseUrl: String = "https://generativelanguage.googleapis.com",
+    geminiModel: String = "gemini-3.8-flash",
+  ): String =
+    when (backend) {
+      BackendId.OPENAI_COMPAT -> pairingKey(backend.name, openAiBaseUrl, openAiModel)
+      BackendId.GEMINI -> pairingKey(backend.name, geminiBaseUrl, geminiModel)
+      BackendId.OLLAMA_LAN -> pairingKey(backend.name, ollamaHost, ollamaModel)
+      BackendId.ON_DEVICE -> pairingKey(backend.name, "on-device", "")
+    }
 
   /**
    * Applies turn-local pairing and fingerprint invalidation onto the live settings.
