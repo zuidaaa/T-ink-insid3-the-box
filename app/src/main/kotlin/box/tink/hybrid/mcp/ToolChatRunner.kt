@@ -5,6 +5,7 @@ import box.tink.hybrid.backend.ChatEvent
 import box.tink.hybrid.backend.ChatMessage
 import box.tink.hybrid.backend.ChatRole
 import box.tink.hybrid.backend.LlmBackend
+import box.tink.hybrid.backend.ModelThoughtPart
 import box.tink.hybrid.backend.ToolCall
 import box.tink.hybrid.backend.ToolCallingBackend
 import box.tink.hybrid.backend.ToolDefinition
@@ -163,6 +164,8 @@ class ToolChatRunner(
         val assembled = StringBuilder()
         var toolCalls: List<ToolCall>? = null
         var finishReason: String? = null
+        var thoughtSignature: String? = null
+        var thoughtParts: List<ModelThoughtPart> = emptyList()
         var streamError: String? = null
         timed {
           val flow =
@@ -181,6 +184,8 @@ class ToolChatRunner(
               is ChatEvent.ToolCalls -> {
                 toolCalls = event.calls
                 finishReason = event.finishReason
+                thoughtSignature = event.thoughtSignature
+                thoughtParts = event.thoughtParts
               }
               is ChatEvent.Completed -> finishReason = event.finishReason
               is ChatEvent.Error -> streamError = event.message
@@ -236,6 +241,8 @@ class ToolChatRunner(
             role = ChatRole.ASSISTANT,
             content = assembled.toString(),
             toolCalls = calls,
+            thoughtSignature = thoughtSignature,
+            thoughtParts = thoughtParts,
           )
         for (call in calls) {
           currentCoroutineContext().ensureActive()

@@ -27,6 +27,12 @@ data class ToolCall(
   val id: String,
   val name: String,
   val arguments: String,
+  val thoughtSignature: String? = null,
+)
+
+data class ModelThoughtPart(
+  val text: String = "",
+  val thoughtSignature: String? = null,
 )
 
 data class ToolResult(
@@ -42,6 +48,8 @@ data class ChatMessage(
   val toolCalls: List<ToolCall> = emptyList(),
   val toolCallId: String? = null,
   val name: String? = null,
+  val thoughtSignature: String? = null,
+  val thoughtParts: List<ModelThoughtPart> = emptyList(),
 )
 
 sealed class ChatEvent {
@@ -56,6 +64,8 @@ sealed class ChatEvent {
   data class ToolCalls(
     val calls: List<ToolCall>,
     val finishReason: String? = null,
+    val thoughtSignature: String? = null,
+    val thoughtParts: List<ModelThoughtPart> = emptyList(),
   ) : ChatEvent()
 }
 

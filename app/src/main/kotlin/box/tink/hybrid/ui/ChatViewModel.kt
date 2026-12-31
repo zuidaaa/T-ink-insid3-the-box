@@ -591,15 +591,17 @@ class ChatViewModel(private val app: HybridApplication) : ViewModel() {
         app.database.messages().getAll().map { ChatMessage(ChatRole.valueOf(it.role), it.content) },
       )
     val pairingKey =
-      McpSettingsCodec.pairingKey(
-        settings.selectedBackend.name,
-        settings.openAiBaseUrl,
-        settings.openAiModel,
+      McpSettingsCodec.pairingKeyFor(
+        backend = settings.selectedBackend,
+        openAiBaseUrl = settings.openAiBaseUrl,
+        openAiModel = settings.openAiModel,
+        ollamaHost = settings.ollamaHost,
+        ollamaModel = settings.ollamaModel,
       )
     val assembled = StringBuilder()
     val runner =
       ToolChatRunner(
-        backend = app.snapshotOpenAiBackend(settings),
+        backend = app.snapshotToolBackend(settings),
         mcpClient = app.mcpClient,
       )
     val result =
