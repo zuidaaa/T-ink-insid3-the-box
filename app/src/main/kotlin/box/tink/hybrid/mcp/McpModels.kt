@@ -34,6 +34,7 @@ data class McpServerConfig(
 data class McpSettings(
   val toolsEnabled: Boolean = false,
   val servers: List<McpServerConfig> = emptyList(),
+  val llmPairings: List<String> = emptyList(),
 )
 
 data class DiscoveredMcpTool(

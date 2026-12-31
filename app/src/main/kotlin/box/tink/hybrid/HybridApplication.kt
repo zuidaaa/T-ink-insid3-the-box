@@ -34,15 +34,21 @@ class HybridApplication : Application() {
     private set
   lateinit var ollamaBackend: OllamaLanBackend
     private set
+  lateinit var openAiBackend: OpenAiCompatBackend
+    private set
   lateinit var router: BackendRouter
     private set
   lateinit var mcpClient: McpClient
     private set
+  private lateinit var httpClient: OkHttpClient
+  private lateinit var lanHttpClient: OkHttpClient
+  private lateinit var networkChecker: AndroidNetworkChecker
 
   override fun onCreate() {
     super.onCreate()
     settingsStore = SecureSettingsStore(this)
     val client = baseClient()
+    httpClient = client
     val connectivity = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
     val lanSockets = LanSocketFactory(connectivity)
     val lanClient =
@@ -56,7 +62,9 @@ class HybridApplication : Application() {
           },
         )
         .build()
+    lanHttpClient = lanClient
     val network = AndroidNetworkChecker(this)
+    networkChecker = network
     mcpClient =
       McpClient(
         client = McpHttp.derive(client),
@@ -83,7 +91,7 @@ class HybridApplication : Application() {
         network = network,
         client = client,
       )
-    val openAi =
+    openAiBackend =
       OpenAiCompatBackend(
         baseUrl = { settingsStore.load().openAiBaseUrl },
         apiKey = { settingsStore.load().openAiApiKey },
@@ -98,10 +106,20 @@ class HybridApplication : Application() {
           BackendId.ON_DEVICE to liteRtBackend,
           BackendId.OLLAMA_LAN to ollamaBackend,
           BackendId.GEMINI to gemini,
-          BackendId.OPENAI_COMPAT to openAi,
+          BackendId.OPENAI_COMPAT to openAiBackend,
         ),
       )
   }
+
+  fun snapshotOpenAiBackend(settings: box.tink.hybrid.data.AppSettings): OpenAiCompatBackend =
+    OpenAiCompatBackend(
+      baseUrl = { settings.openAiBaseUrl },
+      apiKey = { settings.openAiApiKey },
+      model = { settings.openAiModel },
+      network = networkChecker,
+      client = httpClient,
+      lanClient = lanHttpClient,
+    )
 
   private fun baseClient(): OkHttpClient =
     OkHttpClient.Builder()

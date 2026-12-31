@@ -68,6 +68,62 @@ class McpSettingsCodecTest {
   }
 
   @Test
+  fun mergeTurnUpdatesKeepsLiveRevocations() {
+    val snapshotServer =
+      McpServerConfig(
+        id = "srv-1",
+        url = "https://mcp.example.com/mcp",
+        bearerToken = "old-token",
+        consentGranted = true,
+        approvedTools = listOf(ApprovedMcpTool("search", "abc"), ApprovedMcpTool("lookup", "def")),
+      )
+    val snapshot =
+      McpSettings(
+        toolsEnabled = true,
+        servers = listOf(snapshotServer),
+        llmPairings = emptyList(),
+      )
+    val turn =
+      snapshot.copy(
+        llmPairings = listOf("OPENAI_COMPAT|https://api.example|model"),
+      )
+    val live =
+      McpSettings(
+        toolsEnabled = false,
+        servers =
+          listOf(
+            snapshotServer.copy(
+              bearerToken = "new-token",
+              approvedTools = listOf(ApprovedMcpTool("lookup", "def")),
+            ),
+          ),
+        llmPairings = emptyList(),
+      )
+    val merged = McpSettingsCodec.mergeTurnUpdates(live, snapshot, turn)
+    assertFalse(merged.toolsEnabled)
+    assertEquals("new-token", merged.servers.single().bearerToken)
+    assertEquals(listOf(ApprovedMcpTool("lookup", "def")), merged.servers.single().approvedTools)
+    assertEquals(listOf("OPENAI_COMPAT|https://api.example|model"), merged.llmPairings)
+  }
+
+  @Test
+  fun mergeTurnUpdatesDropsFingerprintInvalidationWithoutRestoringRemovedServers() {
+    val snapshotServer =
+      McpServerConfig(
+        id = "srv-1",
+        url = "https://mcp.example.com/mcp",
+        consentGranted = true,
+        approvedTools = listOf(ApprovedMcpTool("search", "old")),
+      )
+    val snapshot = McpSettings(toolsEnabled = true, servers = listOf(snapshotServer, McpServerConfig(id = "gone")))
+    val turn = snapshot.copy(servers = listOf(snapshotServer.copy(approvedTools = emptyList())))
+    val live = McpSettings(toolsEnabled = true, servers = listOf(snapshotServer))
+    val merged = McpSettingsCodec.mergeTurnUpdates(live, snapshot, turn)
+    assertEquals(1, merged.servers.size)
+    assertTrue(merged.servers.single().approvedTools.isEmpty())
+  }
+
+  @Test
   fun appSettingsKeysStaySeparateFromMcpPayload() {
     val encoded = McpSettingsCodec.encode(McpSettings(servers = listOf(McpServerConfig(id = "a"))))
     assertTrue(encoded.contains("\"servers\""))

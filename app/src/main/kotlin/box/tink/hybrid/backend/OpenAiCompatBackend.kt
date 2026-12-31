@@ -3,7 +3,9 @@ package box.tink.hybrid.backend
 import java.net.URI
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.flow
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -19,8 +21,19 @@ class OpenAiCompatBackend(
   private val network: NetworkChecker,
   private val client: OkHttpClient,
   private val lanClient: OkHttpClient = client,
-) : LlmBackend {
-  override fun streamChat(messages: List<ChatMessage>): Flow<ChatEvent> = flow {
+) : LlmBackend, ToolCallingBackend {
+  override fun streamChat(messages: List<ChatMessage>): Flow<ChatEvent> =
+    stream(messages, tools = null)
+
+  override fun streamChatWithTools(
+    messages: List<ChatMessage>,
+    tools: List<ToolDefinition>,
+  ): Flow<ChatEvent> = stream(messages, tools)
+
+  private fun stream(
+    messages: List<ChatMessage>,
+    tools: List<ToolDefinition>?,
+  ): Flow<ChatEvent> = flow {
     val base = baseUrl().trim()
     val key = apiKey()
     val modelName = model().trim()
@@ -36,32 +49,16 @@ class OpenAiCompatBackend(
       emit(ChatEvent.Error("Ungültige OpenAI-Base-URL. Öffentliche Hosts brauchen HTTPS."))
       return@flow
     }
+    val toolMode = tools != null
     val payload =
       buildJsonObject {
         put("model", JsonPrimitive(modelName))
         put("stream", JsonPrimitive(true))
-        put(
-          "messages",
-          buildJsonArray {
-            messages.forEach { message ->
-              add(
-                buildJsonObject {
-                  put(
-                    "role",
-                    JsonPrimitive(
-                      when (message.role) {
-                        ChatRole.USER -> "user"
-                        ChatRole.ASSISTANT -> "assistant"
-                        ChatRole.SYSTEM -> "system"
-                      },
-                    ),
-                  )
-                  put("content", JsonPrimitive(message.content))
-                },
-              )
-            }
-          },
-        )
+        put("messages", encodeMessages(messages))
+        if (toolMode && !tools.isNullOrEmpty()) {
+          put("tools", encodeTools(tools))
+          put("parallel_tool_calls", JsonPrimitive(false))
+        }
       }
     val request =
       Request.Builder()
@@ -71,23 +68,51 @@ class OpenAiCompatBackend(
         .post(payload.toString().toRequestBody(JSON))
         .build()
     val parser = SseParser()
+    val accumulator = if (toolMode) OpenAiToolCallAccumulator() else null
     try {
       val http = if (bindLan) lanClient else client
       http.streamLines(request).collect { line ->
         parser.accept(line).forEach { data ->
-          parseOpenAiDelta(data)?.let { emit(ChatEvent.Token(it)) }
+          handlePayload(data, accumulator)
         }
       }
       parser.finish().forEach { data ->
-        parseOpenAiDelta(data)?.let { emit(ChatEvent.Token(it)) }
+        handlePayload(data, accumulator)
       }
-      emit(ChatEvent.Completed("stop"))
+      if (accumulator != null) {
+        finishToolStream(accumulator)
+      } else {
+        emit(ChatEvent.Completed("stop"))
+      }
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
       rethrowIfCancelled(e)
       emit(ChatEvent.Error(redactSecrets(e.message ?: "OpenAI-Fehler", listOf(key))))
     }
+  }
+
+  private suspend fun FlowCollector<ChatEvent>.handlePayload(
+    data: String,
+    accumulator: OpenAiToolCallAccumulator?,
+  ) {
+    parseOpenAiDelta(data)?.let { emit(ChatEvent.Token(it)) }
+    accumulator?.accept(data)
+  }
+
+  private suspend fun FlowCollector<ChatEvent>.finishToolStream(
+    accumulator: OpenAiToolCallAccumulator,
+  ) {
+    val malformed = accumulator.malformedReason()
+    if (malformed != null) {
+      emit(ChatEvent.Error(malformed))
+      return
+    }
+    if (accumulator.hasToolCalls) {
+      emit(ChatEvent.ToolCalls(accumulator.completedCalls(), accumulator.finishReason))
+      return
+    }
+    emit(ChatEvent.Completed(accumulator.finishReason ?: "stop"))
   }
 
   companion object {
@@ -109,5 +134,79 @@ class OpenAiCompatBackend(
       if (scheme != "http" && scheme != "https") return null
       return withScheme.trimEnd('/')
     }
+
+    internal fun encodeMessages(messages: List<ChatMessage>) =
+      buildJsonArray {
+        messages.forEach { message ->
+          add(
+            buildJsonObject {
+              put(
+                "role",
+                JsonPrimitive(
+                  when (message.role) {
+                    ChatRole.USER -> "user"
+                    ChatRole.ASSISTANT -> "assistant"
+                    ChatRole.SYSTEM -> "system"
+                    ChatRole.TOOL -> "tool"
+                  },
+                ),
+              )
+              if (message.role == ChatRole.TOOL) {
+                put("tool_call_id", JsonPrimitive(message.toolCallId.orEmpty()))
+                put("content", JsonPrimitive(message.content))
+              } else {
+                if (message.content.isNotEmpty() || message.toolCalls.isEmpty()) {
+                  put("content", JsonPrimitive(message.content))
+                } else {
+                  put("content", JsonNull)
+                }
+                if (message.toolCalls.isNotEmpty()) {
+                  put(
+                    "tool_calls",
+                    buildJsonArray {
+                      message.toolCalls.forEach { call ->
+                        add(
+                          buildJsonObject {
+                            put("id", JsonPrimitive(call.id))
+                            put("type", JsonPrimitive("function"))
+                            put(
+                              "function",
+                              buildJsonObject {
+                                put("name", JsonPrimitive(call.name))
+                                put("arguments", JsonPrimitive(call.arguments))
+                              },
+                            )
+                          },
+                        )
+                      }
+                    },
+                  )
+                }
+              }
+            },
+          )
+        }
+      }
+
+    internal fun encodeTools(tools: List<ToolDefinition>) =
+      buildJsonArray {
+        tools.forEach { tool ->
+          add(
+            buildJsonObject {
+              put("type", JsonPrimitive("function"))
+              put(
+                "function",
+                buildJsonObject {
+                  put("name", JsonPrimitive(tool.name))
+                  if (!tool.description.isNullOrBlank()) {
+                    put("description", JsonPrimitive(tool.description))
+                  }
+                  put("parameters", tool.parameters)
+                },
+              )
+            },
+          )
+        }
+      }
   }
 }

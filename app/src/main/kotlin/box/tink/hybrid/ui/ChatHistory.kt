@@ -5,6 +5,7 @@ import box.tink.hybrid.backend.ChatRole
 
 object ChatHistory {
   fun includeInRequest(role: ChatRole, content: String): Boolean {
+    if (role == ChatRole.TOOL) return false
     if (role != ChatRole.ASSISTANT) return content.isNotBlank()
     val trimmed = content.trim()
     if (trimmed.isEmpty()) return false
@@ -33,6 +34,7 @@ object ChatHistory {
           }
         }
         ChatRole.SYSTEM -> out += message
+        ChatRole.TOOL -> Unit
       }
     }
     pendingUser?.let { out += it }

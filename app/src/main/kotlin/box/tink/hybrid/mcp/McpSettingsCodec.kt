@@ -27,6 +27,12 @@ object McpSettingsCodec {
             }
           },
         )
+        put(
+          "llmPairings",
+          buildJsonArray {
+            settings.llmPairings.forEach { add(JsonPrimitive(it)) }
+          },
+        )
       }
       .toString()
 
@@ -42,9 +48,64 @@ object McpSettingsCodec {
       (root["servers"] as? JsonArray)?.mapNotNull { element ->
         (element as? JsonObject)?.let { decodeServer(it) }
       } ?: emptyList()
+    val pairings =
+      (root["llmPairings"] as? JsonArray)?.mapNotNull { element ->
+        (element as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+      } ?: emptyList()
     return McpSettings(
       toolsEnabled = root["toolsEnabled"]?.jsonPrimitive?.booleanOrNull == true,
       servers = servers,
+      llmPairings = pairings,
+    )
+  }
+
+  fun pairingKey(backend: String, baseUrl: String, model: String): String =
+    "$backend|${baseUrl.trim()}|${model.trim()}"
+
+  /**
+   * Applies turn-local pairing and fingerprint invalidation onto the live settings.
+   * Live revocations win: toolsEnabled, removed servers, consent, URLs, tokens, and
+   * unapproved tools are never restored from the start-of-turn snapshot.
+   */
+  fun mergeTurnUpdates(
+    live: McpSettings,
+    snapshot: McpSettings,
+    turn: McpSettings,
+  ): McpSettings {
+    val snapshotById = snapshot.servers.associateBy { it.id }
+    val turnById = turn.servers.associateBy { it.id }
+    val servers =
+      live.servers.map { liveServer ->
+        val snapshotServer = snapshotById[liveServer.id]
+        val turnServer = turnById[liveServer.id]
+        if (
+          snapshotServer == null ||
+            turnServer == null ||
+            liveServer.url.trim() != snapshotServer.url.trim() ||
+            liveServer.url.trim() != turnServer.url.trim()
+        ) {
+          return@map liveServer
+        }
+        val snapshotApprovals = snapshotServer.approvedTools.associateBy { it.name }
+        val turnApprovals = turnServer.approvedTools.associateBy { it.name }
+        val kept =
+          liveServer.approvedTools.filter { liveApproval ->
+            val snapshotApproval = snapshotApprovals[liveApproval.name]
+            if (snapshotApproval == null) {
+              true
+            } else if (liveApproval.fingerprint != snapshotApproval.fingerprint) {
+              true
+            } else {
+              val turnApproval = turnApprovals[liveApproval.name]
+              turnApproval != null && turnApproval.fingerprint == liveApproval.fingerprint
+            }
+          }
+        liveServer.copy(approvedTools = kept)
+      }
+    val newPairings = turn.llmPairings.filterNot { it in snapshot.llmPairings }
+    return live.copy(
+      servers = servers,
+      llmPairings = (live.llmPairings + newPairings).distinct(),
     )
   }
 

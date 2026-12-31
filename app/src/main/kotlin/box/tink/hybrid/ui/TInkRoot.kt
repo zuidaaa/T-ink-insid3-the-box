@@ -2,6 +2,7 @@ package box.tink.hybrid.ui
 
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -22,6 +23,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.Card
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -55,6 +57,8 @@ import box.tink.hybrid.backend.LanHostPolicy
 import box.tink.hybrid.backend.McpUrlResult
 import box.tink.hybrid.data.ModelStore
 import box.tink.hybrid.mcp.McpServerConfig
+import box.tink.hybrid.mcp.ToolActivity
+import box.tink.hybrid.mcp.ToolActivityStatus
 
 private enum class Screen {
   CHAT,
@@ -155,6 +159,49 @@ fun TInkRoot(app: HybridApplication) {
       },
     )
   }
+
+  state.pendingLlmPairingBackend?.let { backendName ->
+    AlertDialog(
+      onDismissRequest = viewModel::declineLlmPairing,
+      title = { Text("MCP-Tools an Backend senden") },
+      text = {
+        Text(
+          "Tool-Namen und Beschreibungen vom MCP-Server werden an $backendName gesendet. Tool-Ergebnisse gehen nach jedem Aufruf ebenfalls an dieses Backend. Es gibt keinen automatischen Wechsel zu einem anderen Backend.",
+        )
+      },
+      confirmButton = {
+        TextButton(onClick = viewModel::confirmLlmPairing) { Text("Zulassen") }
+      },
+      dismissButton = {
+        TextButton(onClick = viewModel::declineLlmPairing) { Text("Ohne Tools fortfahren") }
+      },
+    )
+  }
+
+  state.pendingToolApproval?.let { pending ->
+    AlertDialog(
+      onDismissRequest = viewModel::declinePendingTool,
+      title = { Text("Tool-Aufruf freigeben") },
+      text = {
+        Column(
+          modifier = Modifier.verticalScroll(rememberScrollState()),
+          verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          Text("Server: ${pending.serverName}")
+          Text("Tool: ${pending.toolName}")
+          Text("Backend für das Ergebnis: ${pending.backendName}")
+          Text("Argumente:")
+          Text(pending.argumentsJson, style = MaterialTheme.typography.bodySmall)
+        }
+      },
+      confirmButton = {
+        TextButton(onClick = viewModel::approvePendingTool) { Text("Ausführen") }
+      },
+      dismissButton = {
+        TextButton(onClick = viewModel::declinePendingTool) { Text("Ablehnen") }
+      },
+    )
+  }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -169,9 +216,17 @@ private fun ChatScreen(
   onOpenSettings: () -> Unit,
 ) {
   val listState = rememberLazyListState()
-  LaunchedEffect(state.messages.size, state.messages.lastOrNull()?.content) {
-    if (state.messages.isNotEmpty()) {
-      listState.animateScrollToItem(state.messages.lastIndex)
+  val liveCount = if (state.liveAssistant != null) 1 else 0
+  val activityCount = state.toolActivities.size
+  LaunchedEffect(
+    state.messages.size,
+    state.messages.lastOrNull()?.content,
+    state.liveAssistant?.content,
+    activityCount,
+  ) {
+    val total = state.messages.size + liveCount + activityCount
+    if (total > 0) {
+      listState.animateScrollToItem(total - 1)
     }
   }
   Scaffold(
@@ -220,6 +275,16 @@ private fun ChatScreen(
         items(state.messages, key = { it.id }) { message ->
           MessageBubble(message)
         }
+        state.liveAssistant?.let { live ->
+          if (state.messages.none { it.id == live.id }) {
+            item(key = "live-${live.id}") {
+              MessageBubble(live)
+            }
+          }
+        }
+        items(state.toolActivities, key = { it.id }) { activity ->
+          ToolActivityCard(activity)
+        }
       }
       Row(modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp)) {
         OutlinedTextField(
@@ -247,12 +312,46 @@ private fun MessageBubble(message: UiMessage) {
       ChatRole.USER -> "Du"
       ChatRole.ASSISTANT -> message.backendName ?: "Assistent"
       ChatRole.SYSTEM -> "System"
+      ChatRole.TOOL -> "Tool"
     }
   Column(modifier = Modifier.fillMaxWidth()) {
     Text(title, style = MaterialTheme.typography.labelMedium)
     Text(message.content.ifBlank { "…" }, style = MaterialTheme.typography.bodyLarge)
   }
 }
+
+@Composable
+private fun ToolActivityCard(activity: ToolActivity) {
+  var expanded by remember(activity.id) { mutableStateOf(false) }
+  Card(modifier = Modifier.fillMaxWidth().clickable { expanded = !expanded }) {
+    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+      Text("Tool: ${activity.toolName}", style = MaterialTheme.typography.labelLarge)
+      Text("Server: ${activity.serverName}", style = MaterialTheme.typography.bodySmall)
+      Text("Status: ${statusLabel(activity.status)}", style = MaterialTheme.typography.bodySmall)
+      if (expanded) {
+        Text("Argumente:", style = MaterialTheme.typography.labelMedium)
+        Text(activity.argumentsJson, style = MaterialTheme.typography.bodySmall)
+        activity.resultPreview?.takeIf { it.isNotBlank() }?.let { preview ->
+          Text("Ergebnis:", style = MaterialTheme.typography.labelMedium)
+          Text(preview, style = MaterialTheme.typography.bodySmall)
+        }
+      } else {
+        Text("Tippen zum Aufklappen", style = MaterialTheme.typography.bodySmall)
+      }
+    }
+  }
+}
+
+private fun statusLabel(status: ToolActivityStatus): String =
+  when (status) {
+    ToolActivityStatus.WAITING -> "wartet auf Freigabe"
+    ToolActivityStatus.APPROVED -> "freigegeben"
+    ToolActivityStatus.RUNNING -> "läuft"
+    ToolActivityStatus.FAILED -> "fehlgeschlagen"
+    ToolActivityStatus.CANCELLED -> "abgebrochen"
+    ToolActivityStatus.DECLINED -> "abgelehnt"
+    ToolActivityStatus.DONE -> "fertig"
+  }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -444,7 +543,7 @@ private fun McpSettingsSection(
 ) {
   Text("MCP-Tools", style = MaterialTheme.typography.titleMedium)
   Text(
-    "Standardmäßig aus. Tools werden nur geladen und freigegeben. Der Chat ruft sie in dieser Version noch nicht auf.",
+    "Standardmäßig aus. Freigegebene Nur-lesen-Tools kann das Backend OpenAI-kompatibel im Chat vorschlagen. Jeder Aufruf braucht eine eigene Bestätigung.",
     style = MaterialTheme.typography.bodySmall,
   )
   Row(

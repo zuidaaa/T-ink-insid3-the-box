@@ -17,4 +17,27 @@ class BackendRouter(
       }
     return backend.streamChat(messages)
   }
+
+  fun supportsToolCalling(selected: BackendId): Boolean = backends[selected] is ToolCallingBackend
+
+  fun streamChatWithTools(
+    selected: BackendId,
+    messages: List<ChatMessage>,
+    tools: List<ToolDefinition>,
+  ): Flow<ChatEvent> {
+    val backend =
+      backends[selected]
+        ?: return flow {
+          emit(ChatEvent.Error("Backend ${selected.displayName} ist nicht verfügbar."))
+        }
+    val toolBackend = backend as? ToolCallingBackend
+      ?: return flow {
+        emit(
+          ChatEvent.Error(
+            "Backend ${selected.displayName} unterstützt keine MCP-Tools. Es gibt keinen automatischen Wechsel.",
+          ),
+        )
+      }
+    return toolBackend.streamChatWithTools(messages, tools)
+  }
 }

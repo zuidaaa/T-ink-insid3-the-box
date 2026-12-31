@@ -22,8 +22,14 @@ import box.tink.hybrid.mcp.McpServerConfig
 import box.tink.hybrid.mcp.McpSettings
 import box.tink.hybrid.mcp.McpSettingsCodec
 import box.tink.hybrid.mcp.McpToolPolicy
+import box.tink.hybrid.mcp.PendingToolApproval
+import box.tink.hybrid.mcp.ToolActivity
+import box.tink.hybrid.mcp.ToolChatCallbacks
+import box.tink.hybrid.mcp.ToolChatRunner
+import box.tink.hybrid.mcp.ToolChatSnapshot
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -60,6 +66,10 @@ data class ChatUiState(
   val mcpTools: Map<String, List<DiscoveredMcpTool>> = emptyMap(),
   val mcpInvalidated: Map<String, List<String>> = emptyMap(),
   val mcpConsentServerId: String? = null,
+  val liveAssistant: UiMessage? = null,
+  val toolActivities: List<ToolActivity> = emptyList(),
+  val pendingToolApproval: PendingToolApproval? = null,
+  val pendingLlmPairingBackend: String? = null,
 )
 
 sealed class SizeWarningAction {
@@ -84,6 +94,8 @@ class ChatViewModel(private val app: HybridApplication) : ViewModel() {
   private var downloadJob: Job? = null
   private var sendGeneration = 0
   private var mcpDiscoverGeneration = 0
+  private var pairingWait: CompletableDeferred<Boolean>? = null
+  private var approvalWait: CompletableDeferred<Boolean>? = null
 
   init {
     viewModelScope.launch {
@@ -115,7 +127,18 @@ class ChatViewModel(private val app: HybridApplication) : ViewModel() {
     val settings = app.settingsStore.load()
     persist(settings)
     val generation = ++sendGeneration
-    _state.update { it.copy(draft = "", sending = true, error = null, notice = null) }
+    _state.update {
+      it.copy(
+        draft = "",
+        sending = true,
+        error = null,
+        notice = null,
+        liveAssistant = null,
+        toolActivities = emptyList(),
+        pendingToolApproval = null,
+        pendingLlmPairingBackend = null,
+      )
+    }
     sendJob =
       viewModelScope.launch {
         val userId = UUID.randomUUID().toString()
@@ -124,55 +147,31 @@ class ChatViewModel(private val app: HybridApplication) : ViewModel() {
         app.database.messages().insert(
           MessageEntity(userId, ChatRole.USER.name, text, null, now),
         )
-        app.database.messages().insert(
-          MessageEntity(
-            assistantId,
-            ChatRole.ASSISTANT.name,
-            "",
-            settings.selectedBackend.displayName,
-            now + 1,
-          ),
-        )
-        val history =
-          ChatHistory.forRequest(
-            app.database.messages().getAll()
-              .filter { it.id != assistantId }
-              .map { ChatMessage(ChatRole.valueOf(it.role), it.content) },
-          )
-        val assembled = StringBuilder()
+        val mcpSnapshot = app.settingsStore.loadMcpSettings()
+        val useTools =
+          mcpSnapshot.toolsEnabled && app.router.supportsToolCalling(settings.selectedBackend)
         try {
-          app.router.streamChat(settings.selectedBackend, history).collect { event ->
-            when (event) {
-              is ChatEvent.Token -> {
-                assembled.append(event.text)
-                app.database.messages().updateContent(assistantId, assembled.toString())
-              }
-              is ChatEvent.Notice -> _state.update { it.copy(notice = event.text) }
-              is ChatEvent.Completed -> Unit
-              is ChatEvent.Error -> {
-                _state.update { it.copy(error = event.message) }
-                if (assembled.isEmpty()) {
-                  app.database.messages().deleteById(assistantId)
-                }
-              }
-            }
-          }
-          if (assembled.isEmpty()) {
-            app.database.messages().deleteById(assistantId)
+          if (useTools) {
+            runToolTurn(settings, mcpSnapshot, assistantId, now, generation)
+          } else {
+            runPlainTurn(settings, assistantId, now)
           }
         } catch (e: CancellationException) {
-          if (assembled.isEmpty()) {
-            app.database.messages().deleteById(assistantId)
-          }
           throw e
         } catch (e: Exception) {
           _state.update { it.copy(error = e.message ?: "Unbekannter Fehler") }
-          if (assembled.isEmpty()) {
-            app.database.messages().deleteById(assistantId)
-          }
         } finally {
           if (generation == sendGeneration) {
-            _state.update { it.copy(sending = false) }
+            pairingWait = null
+            approvalWait = null
+            _state.update {
+              it.copy(
+                sending = false,
+                pendingToolApproval = null,
+                pendingLlmPairingBackend = null,
+                liveAssistant = null,
+              )
+            }
           }
         }
       }
@@ -180,14 +179,72 @@ class ChatViewModel(private val app: HybridApplication) : ViewModel() {
 
   fun cancel() {
     sendGeneration++
+    pairingWait?.cancel()
+    approvalWait?.cancel()
+    pairingWait = null
+    approvalWait = null
     app.liteRtBackend.cancel()
     sendJob?.cancel()
     sendJob = null
-    _state.update { it.copy(sending = false) }
+    _state.update {
+      it.copy(
+        sending = false,
+        pendingToolApproval = null,
+        pendingLlmPairingBackend = null,
+        liveAssistant = null,
+        toolActivities =
+          it.toolActivities.map { activity ->
+            if (
+              activity.status == box.tink.hybrid.mcp.ToolActivityStatus.WAITING ||
+                activity.status == box.tink.hybrid.mcp.ToolActivityStatus.APPROVED ||
+                activity.status == box.tink.hybrid.mcp.ToolActivityStatus.RUNNING
+            ) {
+              activity.copy(status = box.tink.hybrid.mcp.ToolActivityStatus.CANCELLED)
+            } else {
+              activity
+            }
+          },
+      )
+    }
+  }
+
+  fun confirmLlmPairing() {
+    pairingWait?.complete(true)
+    pairingWait = null
+    _state.update { it.copy(pendingLlmPairingBackend = null) }
+  }
+
+  fun declineLlmPairing() {
+    pairingWait?.complete(false)
+    pairingWait = null
+    _state.update { it.copy(pendingLlmPairingBackend = null) }
+  }
+
+  fun approvePendingTool() {
+    approvalWait?.complete(true)
+    approvalWait = null
+    _state.update { it.copy(pendingToolApproval = null) }
+  }
+
+  fun declinePendingTool() {
+    approvalWait?.complete(false)
+    approvalWait = null
+    _state.update { it.copy(pendingToolApproval = null) }
   }
 
   fun clearHistory() {
+    if (_state.value.sending) {
+      cancel()
+    }
     viewModelScope.launch { app.database.messages().clear() }
+    _state.update {
+      it.copy(
+        liveAssistant = null,
+        toolActivities = emptyList(),
+        pendingToolApproval = null,
+        pendingLlmPairingBackend = null,
+      )
+    }
   }
 
   fun requestImport() {
@@ -267,6 +324,7 @@ class ChatViewModel(private val app: HybridApplication) : ViewModel() {
     val next = transform(current)
     persistMcp(McpSettingsCodec.upsertServer(_state.value.mcp, next))
     if (current.url.trim() != next.url.trim()) {
+      persistMcp(_state.value.mcp.copy(llmPairings = emptyList()))
       _state.update {
         it.copy(
           mcpTools = it.mcpTools - id,
@@ -461,6 +519,200 @@ class ChatViewModel(private val app: HybridApplication) : ViewModel() {
           _state.update { it.copy(downloading = false, downloadBytes = null, downloadTotal = null) }
         }
       }
+  }
+
+  private suspend fun runPlainTurn(
+    settings: AppSettings,
+    assistantId: String,
+    now: Long,
+  ) {
+    app.database.messages().insert(
+      MessageEntity(
+        assistantId,
+        ChatRole.ASSISTANT.name,
+        "",
+        settings.selectedBackend.displayName,
+        now + 1,
+      ),
+    )
+    val history =
+      ChatHistory.forRequest(
+        app.database.messages().getAll()
+          .filter { it.id != assistantId }
+          .map { ChatMessage(ChatRole.valueOf(it.role), it.content) },
+      )
+    val assembled = StringBuilder()
+    try {
+      app.router.streamChat(settings.selectedBackend, history).collect { event ->
+        when (event) {
+          is ChatEvent.Token -> {
+            assembled.append(event.text)
+            app.database.messages().updateContent(assistantId, assembled.toString())
+          }
+          is ChatEvent.Notice -> _state.update { it.copy(notice = event.text) }
+          is ChatEvent.Completed -> Unit
+          is ChatEvent.ToolCalls ->
+            _state.update {
+              it.copy(error = "Backend ${settings.selectedBackend.displayName} hat unerwartete Tool-Aufrufe geliefert.")
+            }
+          is ChatEvent.Error -> {
+            _state.update { it.copy(error = event.message) }
+            if (assembled.isEmpty()) {
+              app.database.messages().deleteById(assistantId)
+            }
+          }
+        }
+      }
+      if (assembled.isEmpty()) {
+        app.database.messages().deleteById(assistantId)
+      }
+    } catch (e: CancellationException) {
+      if (assembled.isEmpty()) {
+        app.database.messages().deleteById(assistantId)
+      }
+      throw e
+    } catch (e: Exception) {
+      _state.update { it.copy(error = e.message ?: "Unbekannter Fehler") }
+      if (assembled.isEmpty()) {
+        app.database.messages().deleteById(assistantId)
+      }
+    }
+  }
+
+  private suspend fun runToolTurn(
+    settings: AppSettings,
+    mcpSnapshot: McpSettings,
+    assistantId: String,
+    now: Long,
+    generation: Int,
+  ) {
+    val history =
+      ChatHistory.forRequest(
+        app.database.messages().getAll().map { ChatMessage(ChatRole.valueOf(it.role), it.content) },
+      )
+    val pairingKey =
+      McpSettingsCodec.pairingKey(
+        settings.selectedBackend.name,
+        settings.openAiBaseUrl,
+        settings.openAiModel,
+      )
+    val assembled = StringBuilder()
+    val runner =
+      ToolChatRunner(
+        backend = app.snapshotOpenAiBackend(settings),
+        mcpClient = app.mcpClient,
+      )
+    val result =
+      runner.run(
+        history = history,
+        snapshot =
+          ToolChatSnapshot(
+            backendId = settings.selectedBackend,
+            mcp = mcpSnapshot,
+            pairingKey = pairingKey,
+          ),
+        callbacks =
+          object : ToolChatCallbacks {
+            override suspend fun onToken(text: String) {
+              if (generation != sendGeneration) return
+              assembled.append(text)
+              _state.update { current ->
+                current.copy(
+                  liveAssistant =
+                    UiMessage(
+                      assistantId,
+                      ChatRole.ASSISTANT,
+                      assembled.toString(),
+                      settings.selectedBackend.displayName,
+                    ),
+                )
+              }
+            }
+
+            override suspend fun onNotice(text: String) {
+              if (generation != sendGeneration) return
+              _state.update { it.copy(notice = text) }
+            }
+
+            override suspend fun onActivity(activity: ToolActivity) {
+              if (generation != sendGeneration) return
+              _state.update { current ->
+                val next =
+                  current.toolActivities.filterNot { it.id == activity.id } + activity
+                current.copy(toolActivities = next)
+              }
+            }
+
+            override suspend fun onAssistantRoundStarted() {
+              assembled.clear()
+              if (generation != sendGeneration) return
+              _state.update { current ->
+                current.copy(
+                  liveAssistant =
+                    UiMessage(
+                      assistantId,
+                      ChatRole.ASSISTANT,
+                      "",
+                      settings.selectedBackend.displayName,
+                    ),
+                )
+              }
+            }
+
+            override suspend fun awaitPairing(backendName: String): Boolean {
+              val deferred = CompletableDeferred<Boolean>()
+              pairingWait = deferred
+              _state.update { it.copy(pendingLlmPairingBackend = backendName) }
+              return try {
+                deferred.await()
+              } finally {
+                if (generation == sendGeneration && pairingWait === deferred) {
+                  pairingWait = null
+                  _state.update { it.copy(pendingLlmPairingBackend = null) }
+                }
+              }
+            }
+
+            override suspend fun awaitApproval(pending: PendingToolApproval): Boolean {
+              val deferred = CompletableDeferred<Boolean>()
+              approvalWait = deferred
+              _state.update { it.copy(pendingToolApproval = pending) }
+              return try {
+                deferred.await()
+              } finally {
+                if (generation == sendGeneration && approvalWait === deferred) {
+                  approvalWait = null
+                  _state.update { it.copy(pendingToolApproval = null) }
+                }
+              }
+            }
+
+            override fun currentMcpSettings(): McpSettings = app.settingsStore.loadMcpSettings()
+          },
+      )
+    if (generation != sendGeneration) return
+    persistMcp(
+      McpSettingsCodec.mergeTurnUpdates(
+        live = app.settingsStore.loadMcpSettings(),
+        snapshot = mcpSnapshot,
+        turn = result.updatedMcp,
+      ),
+    )
+    result.notice?.let { notice -> _state.update { it.copy(notice = notice) } }
+    result.error?.let { error -> _state.update { it.copy(error = error) } }
+    val finalText = result.finalAssistantText
+    _state.update { it.copy(liveAssistant = null) }
+    if (finalText.isNotBlank()) {
+      app.database.messages().insert(
+        MessageEntity(
+          assistantId,
+          ChatRole.ASSISTANT.name,
+          finalText,
+          settings.selectedBackend.displayName,
+          now + 1,
+        ),
+      )
+    }
   }
 
   private fun persist(settings: AppSettings) {
