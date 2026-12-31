@@ -121,7 +121,11 @@ class OllamaLanBackend(
     }
 
   private fun httpClient(endpoint: ResolvedLanEndpoint): OkHttpClient =
-    if (LanHostPolicy.isLanHost(endpoint.host)) lanClient else client
+    if (LanHostPolicy.isLanHost(endpoint.host) && !LanHostPolicy.isLoopback(endpoint.host)) {
+      lanClient
+    } else {
+      client
+    }
 
   private fun get(endpoint: ResolvedLanEndpoint, url: String): Result<String> {
     return try {

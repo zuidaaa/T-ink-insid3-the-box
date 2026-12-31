@@ -27,6 +27,7 @@ class OpenAiCompatBackend(
     val normalized = normalizeBaseUrl(base)
     val host = normalized?.let { URI(it).host }
     val local = host != null && LanHostPolicy.isLanHost(host)
+    val bindLan = host != null && local && !LanHostPolicy.isLoopback(host)
     BackendPreconditions.openAi(base, key, modelName, network.isOnline(), local)?.let {
       emit(it)
       return@flow
@@ -71,7 +72,7 @@ class OpenAiCompatBackend(
         .build()
     val parser = SseParser()
     try {
-      val http = if (local) lanClient else client
+      val http = if (bindLan) lanClient else client
       http.streamLines(request).collect { line ->
         parser.accept(line).forEach { data ->
           parseOpenAiDelta(data)?.let { emit(ChatEvent.Token(it)) }

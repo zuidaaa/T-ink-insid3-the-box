@@ -262,24 +262,24 @@ private fun SettingsScreen(
         label = { Text("HTTPS-Download-URL") },
       )
       Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        val modelActionsEnabled = !state.sending && state.downloadBytes == null
+        val modelActionsEnabled = !state.sending && !state.downloading
         Button(onClick = onImport, enabled = modelActionsEnabled) { Text("Importieren") }
         Button(onClick = onDownload, enabled = modelActionsEnabled) { Text("Herunterladen") }
         OutlinedButton(onClick = onDeleteModels, enabled = modelActionsEnabled && state.models.isNotEmpty()) {
           Text("Löschen")
         }
       }
-      if (state.downloadBytes != null) {
+      if (state.downloading) {
         val total = state.downloadTotal
         if (total != null && total > 0) {
           LinearProgressIndicator(
-            progress = { (state.downloadBytes.toFloat() / total.toFloat()).coerceIn(0f, 1f) },
+            progress = { ((state.downloadBytes ?: 0L).toFloat() / total.toFloat()).coerceIn(0f, 1f) },
             modifier = Modifier.fillMaxWidth(),
           )
         } else {
           LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
         }
-        Text("${formatSize(state.downloadBytes)} geladen")
+        Text("${formatSize(state.downloadBytes ?: 0L)} geladen")
       }
 
       Text("Ollama-LAN", style = MaterialTheme.typography.titleMedium)

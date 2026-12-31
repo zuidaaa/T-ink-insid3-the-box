@@ -3,6 +3,7 @@ package box.tink.hybrid.backend
 import java.io.IOException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
@@ -21,6 +22,7 @@ fun parseProviderError(payload: String): String? {
     }
   val obj = root as? JsonObject ?: return null
   val error = obj["error"] ?: return null
+  if (error is JsonNull) return null
   val message =
     when (error) {
       is JsonPrimitive -> error.contentOrNull

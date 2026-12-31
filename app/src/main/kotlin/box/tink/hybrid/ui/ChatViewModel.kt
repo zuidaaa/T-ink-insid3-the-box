@@ -33,6 +33,7 @@ data class ChatUiState(
   val messages: List<UiMessage> = emptyList(),
   val draft: String = "",
   val sending: Boolean = false,
+  val downloading: Boolean = false,
   val error: String? = null,
   val notice: String? = null,
   val settings: AppSettings = AppSettings(),
@@ -108,10 +109,11 @@ class ChatViewModel(private val app: HybridApplication) : ViewModel() {
           ),
         )
         val history =
-          app.database.messages().getAll()
-            .filter { it.id != assistantId }
-            .filter { ChatHistory.includeInRequest(ChatRole.valueOf(it.role), it.content) }
-            .map { ChatMessage(ChatRole.valueOf(it.role), it.content) }
+          ChatHistory.forRequest(
+            app.database.messages().getAll()
+              .filter { it.id != assistantId }
+              .map { ChatMessage(ChatRole.valueOf(it.role), it.content) },
+          )
         val assembled = StringBuilder()
         try {
           app.router.streamChat(settings.selectedBackend, history).collect { event ->
@@ -153,8 +155,8 @@ class ChatViewModel(private val app: HybridApplication) : ViewModel() {
 
   fun cancel() {
     sendGeneration++
-    sendJob?.cancel()
     app.liteRtBackend.cancel()
+    sendJob?.cancel()
     sendJob = null
     _state.update { it.copy(sending = false) }
   }
@@ -164,12 +166,12 @@ class ChatViewModel(private val app: HybridApplication) : ViewModel() {
   }
 
   fun requestImport() {
-    if (refuseWhileSending()) return
+    if (refuseWhileBusy()) return
     _state.update { it.copy(showSizeWarning = SizeWarningAction.Import) }
   }
 
   fun requestDownload() {
-    if (refuseWhileSending()) return
+    if (refuseWhileBusy()) return
     val url = _state.value.settings.downloadUrl.ifBlank { ModelStore.DEFAULT_DOWNLOAD_URL }
     _state.update { it.copy(showSizeWarning = SizeWarningAction.Download(url)) }
   }
@@ -195,7 +197,7 @@ class ChatViewModel(private val app: HybridApplication) : ViewModel() {
   }
 
   fun importUri(uri: android.net.Uri) {
-    if (refuseWhileSending()) return
+    if (refuseWhileBusy()) return
     viewModelScope.launch {
       try {
         app.liteRtBackend.unload()
@@ -211,7 +213,7 @@ class ChatViewModel(private val app: HybridApplication) : ViewModel() {
   }
 
   fun deleteModels() {
-    if (refuseWhileSending()) return
+    if (refuseWhileBusy()) return
     viewModelScope.launch {
       app.liteRtBackend.unload()
       app.modelStore.deleteAll()
@@ -253,16 +255,23 @@ class ChatViewModel(private val app: HybridApplication) : ViewModel() {
     }
   }
 
-  private fun refuseWhileSending(): Boolean {
-    if (!_state.value.sending) return false
-    _state.update { it.copy(error = "Bitte die laufende Antwort zuerst abbrechen.") }
-    return true
+  private fun refuseWhileBusy(): Boolean {
+    if (_state.value.sending) {
+      _state.update { it.copy(error = "Bitte die laufende Antwort zuerst abbrechen.") }
+      return true
+    }
+    if (_state.value.downloading) {
+      _state.update { it.copy(error = "Bitte warten, bis der Download fertig ist.") }
+      return true
+    }
+    return false
   }
 
   private fun startDownload(url: String) {
-    if (refuseWhileSending()) return
+    if (refuseWhileBusy()) return
     val previous = downloadJob
     previous?.cancel()
+    _state.update { it.copy(downloading = true, downloadBytes = 0L, error = null) }
     downloadJob =
       viewModelScope.launch {
         previous?.join()
@@ -298,6 +307,8 @@ class ChatViewModel(private val app: HybridApplication) : ViewModel() {
               error = e.message ?: "Download fehlgeschlagen.",
             )
           }
+        } finally {
+          _state.update { it.copy(downloading = false, downloadBytes = null, downloadTotal = null) }
         }
       }
   }

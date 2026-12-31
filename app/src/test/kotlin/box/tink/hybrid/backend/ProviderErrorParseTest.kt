@@ -25,4 +25,14 @@ class ProviderErrorParseTest {
     assertTrue(error is IOException)
     assertEquals("quota exceeded", error?.message)
   }
+
+  @Test
+  fun nullErrorFieldIsNotAFailure() {
+    assertEquals(
+      "Hallo",
+      parseOpenAiDelta(
+        """{"error":null,"choices":[{"delta":{"content":"Hallo"}}]}""",
+      ),
+    )
+  }
 }

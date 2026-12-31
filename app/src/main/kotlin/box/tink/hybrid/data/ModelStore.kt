@@ -61,7 +61,7 @@ class ModelStore(
           partial.outputStream().use { output -> input.copyTo(output) }
         }
         if (partial.length() <= 0L) throw IOException("Die gewählte Datei ist leer.")
-        replaceAtomically(partial, target)
+        ModelFiles.replace(partial, target)
         StoredModel(target, target.length())
       } catch (error: Exception) {
         partial.delete()
@@ -109,7 +109,7 @@ class ModelStore(
               }
             }
             if (partial.length() <= 0L) throw IOException("Leerer Download.")
-            replaceAtomically(partial, target)
+            ModelFiles.replace(partial, target)
             emit(DownloadProgress.Finished(StoredModel(target, target.length())))
           }
         } catch (error: Exception) {
@@ -131,28 +131,6 @@ class ModelStore(
     withContext(Dispatchers.IO) {
       dir.listFiles()?.forEach { it.delete() }
     }
-
-  private fun replaceAtomically(partial: File, target: File) {
-    val backup = File(target.parentFile, "${target.name}.bak")
-    if (backup.exists()) backup.delete()
-    if (target.exists() && !target.renameTo(backup)) {
-      throw IOException("Vorhandenes Modell konnte nicht gesichert werden.")
-    }
-    val moved =
-      if (partial.renameTo(target)) {
-        true
-      } else {
-        partial.copyTo(target, overwrite = true)
-        partial.delete()
-        target.isFile && target.length() > 0L
-      }
-    if (!moved) {
-      target.delete()
-      if (backup.exists()) backup.renameTo(target)
-      throw IOException("Modell konnte nicht gespeichert werden.")
-    }
-    backup.delete()
-  }
 
   private fun queryDisplayName(uri: Uri): String? {
     context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
