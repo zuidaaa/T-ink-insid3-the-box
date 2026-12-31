@@ -220,6 +220,33 @@ class ToolChatRunnerTest {
   }
 
   @Test
+  fun successfulToolResultRedactsMcpSecretsBeforeFollowUp() = runTest {
+    val llm = MockWebServer()
+    val mcp = MockWebServer()
+    llm.enqueue(toolCallSse("search", """{"q":"box"}"""))
+    llm.enqueue(textSse("Ohne Geheimnis."))
+    mcp.dispatcher = mcpDispatcher(callResult = "leak super-secret-token and header-secret")
+    llm.start()
+    mcp.start()
+    try {
+      val start = snapshot(mcp, paired = true, bearerToken = "super-secret-token", headerSecret = "header-secret")
+      val result = runner(llm, mcp).run(history(), start, RecordingCallbacks(true, true))
+      assertEquals("Ohne Geheimnis.", result.finalAssistantText)
+      val toolText = result.memoryMessages.single { it.role == ChatRole.TOOL }.content
+      assertFalse(toolText.contains("super-secret-token"))
+      assertFalse(toolText.contains("header-secret"))
+      assertTrue(toolText.contains("***"))
+      llm.takeRequest()
+      val followUp = llm.takeRequest().body.readUtf8()
+      assertFalse(followUp.contains("super-secret-token"))
+      assertFalse(followUp.contains("header-secret"))
+    } finally {
+      llm.shutdown()
+      mcp.shutdown()
+    }
+  }
+
+  @Test
   fun isErrorToolResultIsPassedBack() = runTest {
     val llm = MockWebServer()
     val mcp = MockWebServer()
@@ -436,6 +463,8 @@ class ToolChatRunnerTest {
     mcp: MockWebServer,
     paired: Boolean,
     fingerprint: String? = null,
+    bearerToken: String = "",
+    headerSecret: String = "",
   ): ToolChatSnapshot {
     val tool = McpTool("search", "Find", buildJsonObject { put("type", "object") }, McpToolAnnotations(true, false, buildJsonObject {
       put("readOnlyHint", true)
@@ -447,6 +476,8 @@ class ToolChatRunnerTest {
         id = "srv",
         displayName = "Test-MCP",
         url = mcp.url("/mcp").toString(),
+        bearerToken = bearerToken,
+        headers = if (headerSecret.isBlank()) emptyMap() else mapOf("X-Api-Key" to headerSecret),
         enabled = true,
         consentGranted = true,
         approvedTools = listOf(ApprovedMcpTool("search", fp)),

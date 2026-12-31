@@ -9,6 +9,7 @@ import box.tink.hybrid.backend.ModelThoughtPart
 import box.tink.hybrid.backend.ToolCall
 import box.tink.hybrid.backend.ToolCallingBackend
 import box.tink.hybrid.backend.ToolDefinition
+import box.tink.hybrid.backend.redactSecrets
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
@@ -361,11 +362,13 @@ class ToolChatRunner(
               ToolActivityStatus.RUNNING,
             ),
           )
+          val secrets = mcpSecrets(callbacks, liveServer)
           val outcome =
             try {
               timed {
                 val raw = mcpClient.callTool(liveServer, call.name, parsedArgs)
-                McpToolResultFormatter.format(raw)
+                val formatted = McpToolResultFormatter.format(raw)
+                formatted.copy(text = redactSecrets(formatted.text, secrets))
               }
             } catch (e: CancellationException) {
               callbacks.onActivity(
@@ -381,7 +384,10 @@ class ToolChatRunner(
             } catch (e: ToolChatTimeoutException) {
               throw e
             } catch (e: Exception) {
-              FormattedMcpToolResult(e.message ?: "Tool-Aufruf fehlgeschlagen.", isError = true)
+              FormattedMcpToolResult(
+                redactSecrets(e.message ?: "Tool-Aufruf fehlgeschlagen.", secrets),
+                isError = true,
+              )
             }
           val preview = outcome.text.take(240)
           callbacks.onActivity(
@@ -481,6 +487,18 @@ class ToolChatRunner(
       byName = byName,
       invalidated = invalidated.distinct(),
     )
+  }
+
+  private fun mcpSecrets(
+    callbacks: ToolChatCallbacks,
+    server: McpServerConfig,
+  ): List<String> {
+    val live = callbacks.currentMcpSettings()
+    return if (live != null) {
+      McpSettingsCodec.secretsOf(live)
+    } else {
+      McpSettingsCodec.secretsOf(server)
+    }
   }
 
   private fun liveAuthorizedServer(

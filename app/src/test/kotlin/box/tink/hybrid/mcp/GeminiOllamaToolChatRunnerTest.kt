@@ -46,6 +46,16 @@ class GeminiOllamaToolChatRunnerTest {
   }
 
   @Test
+  fun geminiFollowUpRedactsEchoedMcpSecrets() = runTest {
+    assertSecretsRedacted(Kind.GEMINI)
+  }
+
+  @Test
+  fun ollamaFollowUpRedactsEchoedMcpSecrets() = runTest {
+    assertSecretsRedacted(Kind.OLLAMA)
+  }
+
+  @Test
   fun pairingIsDistinctPerBackend() = runTest {
     val llm = MockWebServer()
     val mcp = MockWebServer()
@@ -214,6 +224,50 @@ class GeminiOllamaToolChatRunnerTest {
     }
   }
 
+  private suspend fun assertSecretsRedacted(kind: Kind) {
+    val llm = MockWebServer()
+    val mcp = MockWebServer()
+    if (kind == Kind.GEMINI) {
+      llm.enqueue(geminiTool("search", """{"q":"box"}""", "sig-A"))
+      llm.enqueue(geminiText("Ohne Geheimnis."))
+    } else {
+      llm.enqueue(ollamaTool("search", """{"q":"box"}"""))
+      llm.enqueue(ollamaText("Ohne Geheimnis."))
+    }
+    mcp.dispatcher = mcpDispatcher(callResult = "leak super-secret-token and header-secret")
+    llm.start()
+    mcp.start()
+    try {
+      val backendId = if (kind == Kind.GEMINI) BackendId.GEMINI else BackendId.OLLAMA_LAN
+      val key = pairing(backendId, llm)
+      val result =
+        runner(kind, llm, mcp)
+          .run(
+            history(),
+            snapshot(
+              mcp,
+              backendId,
+              key,
+              pairedKeys = listOf(key),
+              bearerToken = "super-secret-token",
+              headerSecret = "header-secret",
+            ),
+            RecordingCallbacks(true, true),
+          )
+      assertEquals("Ohne Geheimnis.", result.finalAssistantText)
+      val toolText = result.memoryMessages.single { it.role == ChatRole.TOOL }.content
+      assertFalse(toolText.contains("super-secret-token"))
+      assertFalse(toolText.contains("header-secret"))
+      llm.takeRequest()
+      val followUp = llm.takeRequest().body.readUtf8()
+      assertFalse(followUp.contains("super-secret-token"))
+      assertFalse(followUp.contains("header-secret"))
+    } finally {
+      llm.shutdown()
+      mcp.shutdown()
+    }
+  }
+
   private suspend fun runRoundTrip(kind: Kind) {
     val llm = MockWebServer()
     val mcp = MockWebServer()
@@ -296,6 +350,8 @@ class GeminiOllamaToolChatRunnerTest {
     backendId: BackendId,
     pairingKey: String,
     pairedKeys: List<String>,
+    bearerToken: String = "",
+    headerSecret: String = "",
   ): ToolChatSnapshot {
     val tool =
       McpTool(
@@ -316,6 +372,8 @@ class GeminiOllamaToolChatRunnerTest {
         id = "srv",
         displayName = "Test-MCP",
         url = mcp.url("/mcp").toString(),
+        bearerToken = bearerToken,
+        headers = if (headerSecret.isBlank()) emptyMap() else mapOf("X-Api-Key" to headerSecret),
         enabled = true,
         consentGranted = true,
         approvedTools = listOf(ApprovedMcpTool("search", McpToolPolicy.fingerprint(tool))),
