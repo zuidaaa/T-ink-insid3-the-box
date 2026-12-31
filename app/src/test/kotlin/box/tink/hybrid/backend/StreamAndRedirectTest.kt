@@ -93,11 +93,43 @@ class StreamAndRedirectTest {
       val original = first.takeRequest()
       val redirected = second.takeRequest()
       assertEquals(null, original.getHeader(RedirectPolicyInterceptor.ORIGIN_HEADER))
-      assertEquals(null, original.getHeader(RedirectPolicyInterceptor.FIRST_HOP_HEADER))
       assertEquals(null, redirected.getHeader("x-goog-api-key"))
       assertEquals(null, redirected.getHeader("Authorization"))
       assertEquals(null, redirected.getHeader(RedirectPolicyInterceptor.ORIGIN_HEADER))
-      assertEquals(null, redirected.getHeader(RedirectPolicyInterceptor.FIRST_HOP_HEADER))
+    } finally {
+      first.shutdown()
+      second.shutdown()
+    }
+  }
+
+  @Test
+  fun redirectedHopDoesNotKeepFirstHopMarker() {
+    val first = MockWebServer()
+    val second = MockWebServer()
+    second.enqueue(MockResponse().setBody("ok"))
+    second.start()
+    first.enqueue(
+      MockResponse()
+        .setResponseCode(302)
+        .addHeader("Location", second.url("/next").toString()),
+    )
+    first.start()
+    val seenOrigin = mutableListOf<String?>()
+    try {
+      val client =
+        OkHttpClient.Builder()
+          .addInterceptor(OriginHostInterceptor())
+          .addNetworkInterceptor { chain ->
+            seenOrigin += chain.request().header(RedirectPolicyInterceptor.ORIGIN_HEADER)
+            chain.proceed(chain.request())
+          }
+          .addNetworkInterceptor(RedirectPolicyInterceptor())
+          .build()
+      client.newCall(Request.Builder().url(first.url("/chat")).get().build()).execute().use { response ->
+        assertEquals(200, response.code)
+      }
+      assertEquals(2, seenOrigin.size)
+      assertTrue(seenOrigin.all { !it.isNullOrBlank() })
     } finally {
       first.shutdown()
       second.shutdown()

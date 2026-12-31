@@ -2,6 +2,9 @@ package box.tink.hybrid.backend
 
 import java.io.IOException
 import java.net.InetAddress
+import java.util.Collections
+import java.util.IdentityHashMap
+import okhttp3.Call
 import okhttp3.Interceptor
 import okhttp3.Response
 
@@ -12,34 +15,43 @@ import okhttp3.Response
  *
  * The origin host travels in a request header that this interceptor removes
  * before the request leaves the device. Redirected requests keep the header
- * because OkHttp copies headers onto the next hop. The first hop is marked
- * separately so a user-entered HTTPS hostname may resolve onto the LAN.
+ * because OkHttp copies headers onto the next hop. The first hop is tracked per
+ * [Call] so a copied header cannot mark a later hop as the user-entered origin.
  */
 class RedirectPolicyInterceptor : Interceptor {
+  private val startedCalls = Collections.synchronizedSet(Collections.newSetFromMap(IdentityHashMap<Call, Boolean>()))
+
   override fun intercept(chain: Interceptor.Chain): Response {
     val request = chain.request()
     val url = request.url
     val originHost = request.header(ORIGIN_HEADER) ?: url.host
-    val firstHop = request.header(FIRST_HOP_HEADER) != null
-    RedirectHopPolicy.check(originHost, url.scheme, url.host, firstHop = firstHop)
-      ?.let { throw IOException(it) }
-    val outbound =
-      request.newBuilder()
-        .removeHeader(ORIGIN_HEADER)
-        .removeHeader(FIRST_HOP_HEADER)
-        .apply {
-          if (!sameHost(originHost, url.host)) {
-            removeHeader("Authorization")
-            removeHeader("x-goog-api-key")
+    val firstHop = startedCalls.add(chain.call())
+    try {
+      RedirectHopPolicy.check(originHost, url.scheme, url.host, firstHop = firstHop)
+        ?.let { throw IOException(it) }
+      val outbound =
+        request.newBuilder()
+          .removeHeader(ORIGIN_HEADER)
+          .apply {
+            if (!sameHost(originHost, url.host)) {
+              removeHeader("Authorization")
+              removeHeader("x-goog-api-key")
+            }
           }
-        }
-        .build()
-    return chain.proceed(outbound)
+          .build()
+      val response = chain.proceed(outbound)
+      if (!response.isRedirect) {
+        startedCalls.remove(chain.call())
+      }
+      return response
+    } catch (error: Exception) {
+      startedCalls.remove(chain.call())
+      throw error
+    }
   }
 
   companion object {
     const val ORIGIN_HEADER = "X-Tink-Origin-Host"
-    const val FIRST_HOP_HEADER = "X-Tink-First-Hop"
 
     internal fun sameHost(left: String, right: String): Boolean =
       LanHostPolicy.normalizeHost(left).equals(LanHostPolicy.normalizeHost(right), ignoreCase = true)
@@ -101,7 +113,6 @@ class OriginHostInterceptor : Interceptor {
       if (request.header(RedirectPolicyInterceptor.ORIGIN_HEADER) == null) {
         request.newBuilder()
           .header(RedirectPolicyInterceptor.ORIGIN_HEADER, request.url.host)
-          .header(RedirectPolicyInterceptor.FIRST_HOP_HEADER, "1")
           .build()
       } else {
         request
