@@ -616,7 +616,7 @@ private fun McpSettingsSection(
 ) {
   Text("MCP-Tools", style = MaterialTheme.typography.titleMedium)
   Text(
-    "Standardmäßig aus. Freigegebene Nur-lesen-Tools können OpenAI-kompatibel, Gemini und Ollama-LAN im Chat vorschlagen. Jeder Aufruf braucht eine eigene Bestätigung. On-Device bleibt ohne Tool-Aufrufe.",
+    "Standardmäßig aus. Freigegebene Nur-lesen-Tools können On-Device, OpenAI-kompatibel, Gemini und Ollama-LAN im Chat vorschlagen. Jeder Aufruf braucht eine eigene Bestätigung.",
     style = MaterialTheme.typography.bodySmall,
   )
   Row(
