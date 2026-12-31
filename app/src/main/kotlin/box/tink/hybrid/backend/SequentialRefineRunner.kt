@@ -79,16 +79,20 @@ object SequentialContext {
       }
     }
     pendingUser?.let { alternating += it }
-    val clipped =
-      alternating.map { message ->
-        message.copy(content = clip(message.content, MAX_MESSAGE_CHARS), toolCalls = emptyList())
-      }
     var sliced =
-      if (clipped.size <= MAX_HISTORY_MESSAGES) clipped else clipped.takeLast(MAX_HISTORY_MESSAGES)
+      if (alternating.size <= MAX_HISTORY_MESSAGES) alternating else alternating.takeLast(MAX_HISTORY_MESSAGES)
     while (sliced.isNotEmpty() && sliced.first().role == ChatRole.ASSISTANT) {
       sliced = sliced.drop(1)
     }
-    return sliced
+    return sliced.mapIndexed { index, message ->
+      val limit =
+        if (index == sliced.lastIndex && message.role == ChatRole.USER) {
+          MAX_PROMPT_CHARS
+        } else {
+          MAX_MESSAGE_CHARS
+        }
+      message.copy(content = clip(message.content, limit), toolCalls = emptyList())
+    }
   }
 
   fun draftMessages(history: List<ChatMessage>): List<ChatMessage> =
@@ -140,6 +144,7 @@ class SequentialRefineRunner(
   private val router: BackendRouter,
   private val backendId: BackendId,
   private val timeoutMs: Long = OVERALL_TIMEOUT_MS,
+  private val onStopBackend: () -> Unit = {},
 ) {
   suspend fun run(
     history: List<ChatMessage>,
@@ -172,6 +177,7 @@ class SequentialRefineRunner(
         SequentialRefineResult(finalText = revised, draft = draft, critique = critique)
       }
     } catch (e: TimeoutCancellationException) {
+      onStopBackend()
       SequentialRefineResult(
         finalText = "",
         draft = draft,
@@ -188,6 +194,7 @@ class SequentialRefineRunner(
         failedStage = e.stage,
       )
     } catch (e: CancellationException) {
+      onStopBackend()
       throw e
     } catch (e: Exception) {
       SequentialRefineResult(

@@ -113,6 +113,21 @@ class ChatViewModelSequentialTest {
   }
 
   @Test
+  fun cancelledSequentialCleanupDoesNotHideNewerLiveAnswer() = runTest {
+    val started = CompletableDeferred<Unit>()
+    val backend = HangingRevisionBackend(started)
+    val session = Session(backend)
+    session.settings = session.settings.copy(sequentialRefineEnabled = true)
+    val job = launch { session.send("Frage") }
+    started.await()
+    session.cancel()
+    session.live = "neue Antwort"
+    job.join()
+
+    assertEquals("neue Antwort", session.live)
+  }
+
+  @Test
   fun virtualTimeoutSurfacesTimeoutErrorWithoutPersistingAssistant() = runTest {
     val session = Session(SlowBackend(), timeoutMs = 180_000)
     session.settings = session.settings.copy(sequentialRefineEnabled = true)
@@ -204,7 +219,9 @@ class ChatViewModelSequentialTest {
     }
 
     suspend fun clearHistory() {
+      val inFlight = sendJob
       cancel()
+      inFlight?.join()
       store.clear()
       trace = null
       live = null

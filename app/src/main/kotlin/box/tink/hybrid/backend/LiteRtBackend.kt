@@ -89,6 +89,11 @@ class LiteRtBackend(
             }
             emit(ChatEvent.Completed("stop"))
           } catch (e: CancellationException) {
+            try {
+              conversation?.cancelProcess()
+            } catch (_: Exception) {
+              // Native cancellation is best-effort; the collector still stops.
+            }
             throw e
           } catch (e: Exception) {
             rethrowIfCancelled(e)

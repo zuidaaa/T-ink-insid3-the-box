@@ -38,6 +38,7 @@ interface ChatTurnCallbacks {
 class ChatTurnController(
   private val store: ChatMessageStore,
   private val sequentialTimeoutMs: Long = SequentialRefineRunner.OVERALL_TIMEOUT_MS,
+  private val onStopBackend: () -> Unit = {},
 ) {
   suspend fun runPlainTurn(
     router: BackendRouter,
@@ -120,7 +121,7 @@ class ChatTurnController(
     if (mcpPausedNotice != null && callbacks.isCurrent(generation)) {
       callbacks.onNotice(mcpPausedNotice)
     }
-    val runner = SequentialRefineRunner(router, backendId, sequentialTimeoutMs)
+    val runner = SequentialRefineRunner(router, backendId, sequentialTimeoutMs, onStopBackend)
     try {
       val result =
         runner.run(
@@ -174,6 +175,7 @@ class ChatTurnController(
       }
       val finalText = result.finalText.trim()
       if (finalText.isNotEmpty()) {
+        if (!callbacks.isCurrent(generation)) return
         store.insert(
           MessageEntity(
             assistantId,
@@ -183,9 +185,14 @@ class ChatTurnController(
             now + 1,
           ),
         )
+        if (!callbacks.isCurrent(generation)) {
+          store.deleteById(assistantId)
+        }
       }
     } catch (e: CancellationException) {
-      callbacks.onClearLiveAssistant()
+      if (callbacks.isCurrent(generation)) {
+        callbacks.onClearLiveAssistant()
+      }
       throw e
     }
   }

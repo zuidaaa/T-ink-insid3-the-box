@@ -97,6 +97,22 @@ class SequentialRefineRunnerTest {
   }
 
   @Test
+  fun currentQuestionUsesTheSamePromptBoundInEveryStage() = runTest {
+    val backend = ScriptedBackend(listOf("D", "K", "R"))
+    val router = BackendRouter(mapOf(BackendId.GEMINI to backend))
+    val question = "q".repeat(SequentialContext.MAX_MESSAGE_CHARS + 80)
+
+    SequentialRefineRunner(router, BackendId.GEMINI)
+      .run(listOf(ChatMessage(ChatRole.USER, question)), question, RecordingCallbacks())
+
+    val expected = SequentialContext.clip(question, SequentialContext.MAX_PROMPT_CHARS)
+    assertEquals(expected, backend.calls[0].last { it.role == ChatRole.USER }.content)
+    assertEquals(expected, backend.calls[1].first { it.role == ChatRole.USER }.content)
+    assertEquals(expected, backend.calls[2].first { it.role == ChatRole.USER }.content)
+    assertTrue(expected.length > SequentialContext.MAX_MESSAGE_CHARS)
+  }
+
+  @Test
   fun stageFailureStopsWithoutCallingLaterStagesOrCloud() = runTest {
     val local = FailingOnCallBackend(failOnCall = 2, message = "Ollama-Host fehlt")
     val cloud = RecordingBackend("gemini")
@@ -202,12 +218,14 @@ class SequentialRefineRunnerTest {
         }
       }
     val router = BackendRouter(mapOf(BackendId.ON_DEVICE to slow))
+    var stopped = 0
     val result =
-      SequentialRefineRunner(router, BackendId.ON_DEVICE, timeoutMs = 180_000)
+      SequentialRefineRunner(router, BackendId.ON_DEVICE, timeoutMs = 180_000, onStopBackend = { stopped += 1 })
         .run(listOf(ChatMessage(ChatRole.USER, "hi")), "hi", RecordingCallbacks())
     assertTrue(result.timedOut)
     assertEquals(SequentialRefineRunner.TIMEOUT_MESSAGE, result.error)
     assertFalse(result.error!!.contains("abgebrochen", ignoreCase = true))
+    assertEquals(1, stopped)
   }
 
   @Test

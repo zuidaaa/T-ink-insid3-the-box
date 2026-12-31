@@ -96,7 +96,11 @@ class ChatViewModel(private val app: HybridApplication) : ViewModel() {
   private var mcpDiscoverGeneration = 0
   private var pairingWait: CompletableDeferred<Boolean>? = null
   private var approvalWait: CompletableDeferred<Boolean>? = null
-  private val turnController = ChatTurnController(RoomChatMessageStore(app.database.messages()))
+  private val turnController =
+    ChatTurnController(
+      RoomChatMessageStore(app.database.messages()),
+      onStopBackend = { app.liteRtBackend.cancel() },
+    )
 
   init {
     viewModelScope.launch {
@@ -257,10 +261,14 @@ class ChatViewModel(private val app: HybridApplication) : ViewModel() {
   }
 
   fun clearHistory() {
+    val inFlight = sendJob
     if (_state.value.sending) {
       cancel()
     }
-    viewModelScope.launch { app.database.messages().clear() }
+    viewModelScope.launch {
+      inFlight?.join()
+      app.database.messages().clear()
+    }
     _state.update {
       it.copy(
         liveAssistant = null,
