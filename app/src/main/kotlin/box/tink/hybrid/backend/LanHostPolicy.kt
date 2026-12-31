@@ -11,10 +11,25 @@ data class ResolvedLanEndpoint(
   val baseUrl: String,
 )
 
+data class ResolvedMcpEndpoint(
+  val scheme: String,
+  val host: String,
+  val port: Int,
+  val path: String,
+  val url: String,
+  val cleartextWarning: Boolean,
+)
+
 sealed class LanHostResult {
   data class Ok(val endpoint: ResolvedLanEndpoint) : LanHostResult()
 
   data class Rejected(val reason: String) : LanHostResult()
+}
+
+sealed class McpUrlResult {
+  data class Ok(val endpoint: ResolvedMcpEndpoint) : McpUrlResult()
+
+  data class Rejected(val reason: String) : McpUrlResult()
 }
 
 /**
@@ -69,6 +84,72 @@ object LanHostPolicy {
     val baseUrl = "$scheme://$authority$path"
     return LanHostResult.Ok(ResolvedLanEndpoint(scheme, host, port, baseUrl))
   }
+
+  /**
+   * Validates a user-entered remote MCP server URL. Defaults to HTTPS on port 443.
+   * Cleartext HTTP is allowed only for LAN hosts and is flagged with [ResolvedMcpEndpoint.cleartextWarning].
+   * Embedded credentials and non-HTTP schemes are rejected. Paths such as `/mcp` are preserved.
+   */
+  fun resolveMcp(rawUrl: String): McpUrlResult {
+    val trimmed = rawUrl.trim()
+    if (trimmed.isEmpty()) {
+      return McpUrlResult.Rejected("MCP-Server-URL fehlt.")
+    }
+
+    val withScheme = if (trimmed.contains("://")) trimmed else "https://$trimmed"
+    val uri =
+      try {
+        URI(withScheme)
+      } catch (_: Exception) {
+        return McpUrlResult.Rejected("Ungültige MCP-Server-URL.")
+      }
+
+    if (!uri.userInfo.isNullOrEmpty() || withScheme.substringAfter("://").substringBefore("/").contains("@")) {
+      return McpUrlResult.Rejected("MCP-URLs dürfen keine eingebetteten Zugangsdaten enthalten.")
+    }
+
+    val scheme = (uri.scheme ?: "").lowercase()
+    if (scheme != "http" && scheme != "https") {
+      return McpUrlResult.Rejected("MCP-Server-URL muss http oder https verwenden.")
+    }
+
+    val host = uri.host?.trim()?.lowercase().orEmpty()
+    if (host.isEmpty()) {
+      return McpUrlResult.Rejected("Ungültige MCP-Server-URL.")
+    }
+
+    val lan = isLanHost(host)
+    if (scheme == "http" && !lan) {
+      return McpUrlResult.Rejected(
+        "Cleartext-HTTP ist nur für private LAN-Adressen, localhost oder .local erlaubt. Öffentliche Hosts brauchen HTTPS.",
+      )
+    }
+
+    val port =
+      when {
+        uri.port > 0 -> uri.port
+        scheme == "https" -> 443
+        else -> 80
+      }
+    val defaultPort = if (scheme == "https") 443 else 80
+    val authority = if (port == defaultPort) hostForUrl(host) else "${hostForUrl(host)}:$port"
+    val path = uri.rawPath.orEmpty()
+    val query = uri.rawQuery?.let { "?$it" }.orEmpty()
+    val url = "$scheme://$authority$path$query"
+    return McpUrlResult.Ok(
+      ResolvedMcpEndpoint(
+        scheme = scheme,
+        host = host,
+        port = port,
+        path = path,
+        url = url,
+        cleartextWarning = scheme == "http" && lan,
+      ),
+    )
+  }
+
+  private fun hostForUrl(host: String): String =
+    if (host.contains(':') && !host.startsWith("[")) "[$host]" else host
 
   fun isLoopback(host: String): Boolean {
     val h = host.lowercase().removePrefix("[").removeSuffix("]")

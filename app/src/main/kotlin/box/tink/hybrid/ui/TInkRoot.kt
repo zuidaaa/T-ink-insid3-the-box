@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.ui.Alignment
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -21,6 +22,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExposedDropdownMenuBox
@@ -31,6 +33,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -48,7 +51,10 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import box.tink.hybrid.HybridApplication
 import box.tink.hybrid.backend.BackendId
 import box.tink.hybrid.backend.ChatRole
+import box.tink.hybrid.backend.LanHostPolicy
+import box.tink.hybrid.backend.McpUrlResult
 import box.tink.hybrid.data.ModelStore
+import box.tink.hybrid.mcp.McpServerConfig
 
 private enum class Screen {
   CHAT,
@@ -94,6 +100,14 @@ fun TInkRoot(app: HybridApplication) {
         onDownload = viewModel::requestDownload,
         onDeleteModels = viewModel::deleteModels,
         onCheckOllama = viewModel::checkOllama,
+        onMcpToolsEnabled = viewModel::setMcpToolsEnabled,
+        onAddMcpServer = viewModel::addMcpServer,
+        onUpdateMcpServer = viewModel::updateMcpServer,
+        onMcpHeaderDraft = viewModel::updateMcpHeaderDraft,
+        onSaveMcpServer = viewModel::saveMcpServer,
+        onRemoveMcpServer = viewModel::removeMcpServer,
+        onCheckMcpServer = viewModel::requestMcpDiscover,
+        onToggleMcpTool = viewModel::setMcpToolApproved,
       )
   }
 
@@ -107,6 +121,37 @@ fun TInkRoot(app: HybridApplication) {
       },
       dismissButton = {
         TextButton(onClick = viewModel::dismissSizeWarning) { Text("Abbrechen") }
+      },
+    )
+  }
+
+  state.mcpConsentServerId?.let { serverId ->
+    val server = state.mcp.servers.find { it.id == serverId }
+    val resolved = server?.url?.let { LanHostPolicy.resolveMcp(it) }
+    val endpoint = (resolved as? McpUrlResult.Ok)?.endpoint
+    val target = endpoint?.url ?: server?.url.orEmpty()
+    val cleartext = endpoint?.cleartextWarning == true
+    AlertDialog(
+      onDismissRequest = viewModel::dismissMcpConsent,
+      title = { Text("MCP-Server verbinden") },
+      text = {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+          Text(
+            "Die App sendet eine Anfrage an $target, um die Tool-Liste zu laden. Chat-Inhalte werden dabei nicht gesendet.",
+          )
+          if (cleartext) {
+            Text(
+              "Warnung: Diese LAN-Adresse verwendet unverschlüsseltes HTTP. Daten und Tokens können im lokalen Netz mitgelesen werden.",
+              color = MaterialTheme.colorScheme.error,
+            )
+          }
+        }
+      },
+      confirmButton = {
+        TextButton(onClick = viewModel::confirmMcpConsent) { Text("Verbinden") }
+      },
+      dismissButton = {
+        TextButton(onClick = viewModel::dismissMcpConsent) { Text("Abbrechen") }
       },
     )
   }
@@ -220,6 +265,14 @@ private fun SettingsScreen(
   onDownload: () -> Unit,
   onDeleteModels: () -> Unit,
   onCheckOllama: () -> Unit,
+  onMcpToolsEnabled: (Boolean) -> Unit,
+  onAddMcpServer: () -> Unit,
+  onUpdateMcpServer: (String, (McpServerConfig) -> McpServerConfig) -> Unit,
+  onMcpHeaderDraft: (String, String) -> Unit,
+  onSaveMcpServer: (String) -> Boolean,
+  onRemoveMcpServer: (String) -> Unit,
+  onCheckMcpServer: (String) -> Unit,
+  onToggleMcpTool: (String, String, Boolean) -> Unit,
 ) {
   Scaffold(
     topBar = {
@@ -355,11 +408,199 @@ private fun SettingsScreen(
         modifier = Modifier.fillMaxWidth(),
         label = { Text("OpenAI-Modell") },
       )
+
+      McpSettingsSection(
+        state = state,
+        onMcpToolsEnabled = onMcpToolsEnabled,
+        onAddMcpServer = onAddMcpServer,
+        onUpdateMcpServer = onUpdateMcpServer,
+        onMcpHeaderDraft = onMcpHeaderDraft,
+        onSaveMcpServer = onSaveMcpServer,
+        onRemoveMcpServer = onRemoveMcpServer,
+        onCheckMcpServer = onCheckMcpServer,
+        onToggleMcpTool = onToggleMcpTool,
+      )
+
       Spacer(Modifier.height(24.dp))
       Text(
         "Schlüssel liegen nur verschlüsselt auf dem Gerät. Es gibt keinen automatischen Wechsel vom lokalen Backend in die Cloud.",
         style = MaterialTheme.typography.bodySmall,
       )
+    }
+  }
+}
+
+@Composable
+private fun McpSettingsSection(
+  state: ChatUiState,
+  onMcpToolsEnabled: (Boolean) -> Unit,
+  onAddMcpServer: () -> Unit,
+  onUpdateMcpServer: (String, (McpServerConfig) -> McpServerConfig) -> Unit,
+  onMcpHeaderDraft: (String, String) -> Unit,
+  onSaveMcpServer: (String) -> Boolean,
+  onRemoveMcpServer: (String) -> Unit,
+  onCheckMcpServer: (String) -> Unit,
+  onToggleMcpTool: (String, String, Boolean) -> Unit,
+) {
+  Text("MCP-Tools", style = MaterialTheme.typography.titleMedium)
+  Text(
+    "Standardmäßig aus. Tools werden nur geladen und freigegeben. Der Chat ruft sie in dieser Version noch nicht auf.",
+    style = MaterialTheme.typography.bodySmall,
+  )
+  Row(
+    modifier = Modifier.fillMaxWidth(),
+    verticalAlignment = Alignment.CenterVertically,
+    horizontalArrangement = Arrangement.SpaceBetween,
+  ) {
+    Text("MCP-Tools verwenden")
+    Switch(checked = state.mcp.toolsEnabled, onCheckedChange = onMcpToolsEnabled)
+  }
+  if (state.mcp.servers.isEmpty()) {
+    Text("Kein MCP-Server konfiguriert.")
+  }
+  state.mcp.servers.forEach { server ->
+    McpServerEditor(
+      server = server,
+      headerDraft = state.mcpHeaderDrafts[server.id] ?: "",
+      tools = state.mcpTools[server.id].orEmpty(),
+      invalidated = state.mcpInvalidated[server.id].orEmpty(),
+      discovering = state.mcpDiscovering,
+      onUpdate = { transform -> onUpdateMcpServer(server.id, transform) },
+      onHeaderDraft = { value -> onMcpHeaderDraft(server.id, value) },
+      onSave = { onSaveMcpServer(server.id) },
+      onRemove = { onRemoveMcpServer(server.id) },
+      onCheck = { onCheckMcpServer(server.id) },
+      onToggleTool = { name, approved -> onToggleMcpTool(server.id, name, approved) },
+    )
+  }
+  OutlinedButton(onClick = onAddMcpServer) { Text("MCP-Server hinzufügen") }
+  state.mcpStatus?.let { Text(it) }
+}
+
+@Composable
+private fun McpServerEditor(
+  server: McpServerConfig,
+  headerDraft: String,
+  tools: List<box.tink.hybrid.mcp.DiscoveredMcpTool>,
+  invalidated: List<String>,
+  discovering: Boolean,
+  onUpdate: ((McpServerConfig) -> McpServerConfig) -> Unit,
+  onHeaderDraft: (String) -> Unit,
+  onSave: () -> Unit,
+  onRemove: () -> Unit,
+  onCheck: () -> Unit,
+  onToggleTool: (String, Boolean) -> Unit,
+) {
+  val resolved = if (server.url.isBlank()) null else LanHostPolicy.resolveMcp(server.url)
+  val endpoint = (resolved as? McpUrlResult.Ok)?.endpoint
+  Text(server.displayName.ifBlank { "MCP-Server" }, style = MaterialTheme.typography.titleSmall)
+  Row(
+    modifier = Modifier.fillMaxWidth(),
+    verticalAlignment = Alignment.CenterVertically,
+    horizontalArrangement = Arrangement.SpaceBetween,
+  ) {
+    Text("Server aktiv")
+    Switch(
+      checked = server.enabled,
+      onCheckedChange = { enabled -> onUpdate { it.copy(enabled = enabled) } },
+      enabled = !discovering,
+    )
+  }
+  OutlinedTextField(
+    value = server.displayName,
+    onValueChange = { value -> onUpdate { it.copy(displayName = value) } },
+    modifier = Modifier.fillMaxWidth(),
+    label = { Text("Anzeigename") },
+    enabled = !discovering,
+  )
+  OutlinedTextField(
+    value = server.url,
+    onValueChange = { value -> onUpdate { it.copy(url = value) } },
+    modifier = Modifier.fillMaxWidth(),
+    label = { Text("MCP-Server-URL") },
+    placeholder = { Text("https://mcp.example.com/mcp") },
+    enabled = !discovering,
+  )
+  if (endpoint?.cleartextWarning == true) {
+    Text(
+      "Warnung: Cleartext-HTTP ist nur im LAN erlaubt. Die Verbindung ist unverschlüsselt.",
+      color = MaterialTheme.colorScheme.error,
+      style = MaterialTheme.typography.bodySmall,
+    )
+  }
+  if (resolved is McpUrlResult.Rejected && server.url.isNotBlank()) {
+    Text(resolved.reason, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+  }
+  OutlinedTextField(
+    value = server.bearerToken,
+    onValueChange = { value -> onUpdate { it.copy(bearerToken = value) } },
+    modifier = Modifier.fillMaxWidth(),
+    label = { Text("Bearer-Token (optional)") },
+    visualTransformation = PasswordVisualTransformation(),
+    enabled = !discovering,
+  )
+  OutlinedTextField(
+    value = headerDraft,
+    onValueChange = onHeaderDraft,
+    modifier = Modifier.fillMaxWidth(),
+    label = { Text("Zusätzliche Header") },
+    placeholder = { Text("X-Api-Key: …") },
+    visualTransformation = PasswordVisualTransformation(),
+    enabled = !discovering,
+  )
+  Text(
+    "Speichern baut keine Verbindung auf. Token und Header bleiben verschlüsselt und werden nicht angezeigt.",
+    style = MaterialTheme.typography.bodySmall,
+  )
+  Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    Button(onClick = onSave, enabled = !discovering) { Text("Speichern") }
+    Button(onClick = onCheck, enabled = !discovering && server.url.isNotBlank()) {
+      Text("Server prüfen / Tools laden")
+    }
+    OutlinedButton(onClick = onRemove, enabled = !discovering) { Text("Entfernen") }
+  }
+  if (invalidated.isNotEmpty()) {
+    Text(
+      "Zuvor freigegebene Tools wurden deaktiviert, weil sich die Tool-Definition geändert hat: ${invalidated.joinToString()}. Bitte erneut prüfen und freigeben.",
+      color = MaterialTheme.colorScheme.error,
+      style = MaterialTheme.typography.bodySmall,
+    )
+  }
+  if (tools.isNotEmpty()) {
+    Text("Gefundene Tools", style = MaterialTheme.typography.titleSmall)
+    Text(
+      "Nur Tools mit readOnlyHint und ohne destructiveHint können freigegeben werden. Alle Tools sind zunächst deaktiviert.",
+      style = MaterialTheme.typography.bodySmall,
+    )
+    tools.forEach { discovered ->
+      val enabled = discovered.eligible
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Checkbox(
+          checked = discovered.approved,
+          onCheckedChange = { checked -> onToggleTool(discovered.tool.name, checked) },
+          enabled = enabled && !discovering,
+        )
+        Column(modifier = Modifier.weight(1f)) {
+          Text(discovered.tool.name)
+          discovered.tool.description?.takeIf { it.isNotBlank() }?.let {
+            Text(it, style = MaterialTheme.typography.bodySmall)
+          }
+          Text(
+            when {
+              discovered.invalidated -> "Deaktiviert: Tool-Definition hat sich geändert."
+              discovered.eligible -> "Nur-lesen, Freigabe möglich."
+              discovered.tool.annotations.destructiveHint == true -> "Nicht zulässig: destructiveHint."
+              else -> "Nicht zulässig: kein readOnlyHint."
+            },
+            style = MaterialTheme.typography.bodySmall,
+            color =
+              if (discovered.eligible) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+          )
+        }
+      }
     }
   }
 }

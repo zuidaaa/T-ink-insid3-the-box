@@ -17,6 +17,8 @@ import box.tink.hybrid.data.ChatDatabase
 import box.tink.hybrid.data.LanSocketFactory
 import box.tink.hybrid.data.ModelStore
 import box.tink.hybrid.data.SecureSettingsStore
+import box.tink.hybrid.mcp.McpClient
+import box.tink.hybrid.mcp.McpHttp
 import java.util.concurrent.TimeUnit
 import okhttp3.Dns
 import okhttp3.OkHttpClient
@@ -33,6 +35,8 @@ class HybridApplication : Application() {
   lateinit var ollamaBackend: OllamaLanBackend
     private set
   lateinit var router: BackendRouter
+    private set
+  lateinit var mcpClient: McpClient
     private set
 
   override fun onCreate() {
@@ -52,12 +56,18 @@ class HybridApplication : Application() {
           },
         )
         .build()
+    val network = AndroidNetworkChecker(this)
+    mcpClient =
+      McpClient(
+        client = McpHttp.derive(client),
+        lanClient = McpHttp.derive(lanClient),
+        network = network,
+      )
     modelStore = ModelStore(this, client)
     database =
       Room.databaseBuilder(this, ChatDatabase::class.java, "tink-chat.db")
         .fallbackToDestructiveMigration(dropAllTables = true)
         .build()
-    val network = AndroidNetworkChecker(this)
     liteRtBackend = LiteRtBackend(this) { modelStore.currentModel()?.file?.absolutePath }
     ollamaBackend =
       OllamaLanBackend(
