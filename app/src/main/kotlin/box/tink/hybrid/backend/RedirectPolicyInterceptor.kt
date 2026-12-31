@@ -23,7 +23,7 @@ class RedirectPolicyInterceptor : Interceptor {
     val originHost = request.header(ORIGIN_HEADER) ?: url.host
     val firstHop = RedirectHopTracker.consumeFirstHop()
     if (firstHop) {
-      RedirectHopTracker.recordFirstHopLocal(RedirectHopPolicy.isLocalHop(url.host))
+      RedirectHopTracker.recordFirstHopLocal(RedirectHopPolicy.isExclusivelyLocalHop(url.host))
     }
     RedirectHopPolicy.check(
       originHost,
@@ -73,10 +73,12 @@ object RedirectHopPolicy {
       return "Cleartext-HTTP ist nur für private LAN-Adressen, localhost oder .local erlaubt."
     }
     // The first hop is the host the user entered. A later hop may stay on that
-    // same host only when the first hop already resolved locally. A public first
-    // hop must not follow the same name onto loopback or the LAN after DNS
-    // changes, including a redirect that only changes the port. A different
-    // local hop stays blocked unless the origin itself is a literal LAN host.
+    // same host only when every first-hop address was local. A mixed public and
+    // private answer can connect publicly, so it must not unlock a later local
+    // hop. A public first hop must not follow the same name onto loopback or
+    // the LAN after DNS changes, including a redirect that only changes the
+    // port. A different local hop stays blocked unless the origin itself is a
+    // literal LAN host.
     if (
       !firstHop &&
         !LanHostPolicy.isLanHost(originHost) &&
@@ -96,6 +98,17 @@ object RedirectHopPolicy {
     val normalized = LanHostPolicy.normalizeHost(host)
     if (normalized.isEmpty() || LanHostPolicy.isIpLiteral(normalized)) return false
     return resolve(normalized).any { LanHostPolicy.isLocalAddress(it) }
+  }
+
+  internal fun isExclusivelyLocalHop(
+    host: String,
+    resolve: (String) -> List<InetAddress> = LanHostPolicy::lookup,
+  ): Boolean {
+    if (LanHostPolicy.isLanHost(host)) return true
+    val normalized = LanHostPolicy.normalizeHost(host)
+    if (normalized.isEmpty() || LanHostPolicy.isIpLiteral(normalized)) return false
+    val addresses = resolve(normalized)
+    return addresses.isNotEmpty() && addresses.all { LanHostPolicy.isLocalAddress(it) }
   }
 
   private fun sameHost(left: String, right: String): Boolean =

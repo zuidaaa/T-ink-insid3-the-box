@@ -2,7 +2,9 @@ package box.tink.hybrid.backend
 
 import java.net.InetAddress
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class RedirectHopPolicyTest {
@@ -135,6 +137,19 @@ class RedirectHopPolicyTest {
     assertEquals(
       RedirectHopPolicy.LOCAL_REDIRECT,
       RedirectHopPolicy.check("mixed.example", "https", "192.168.1.10", mixedOrigin),
+    )
+    assertTrue(RedirectHopPolicy.isLocalHop("mixed.example", mixedOrigin))
+    assertFalse(RedirectHopPolicy.isExclusivelyLocalHop("mixed.example", mixedOrigin))
+    assertEquals(
+      RedirectHopPolicy.LOCAL_REDIRECT,
+      RedirectHopPolicy.check(
+        "mixed.example",
+        "https",
+        "mixed.example",
+        mixedOrigin,
+        firstHop = false,
+        firstHopWasLocal = RedirectHopPolicy.isExclusivelyLocalHop("mixed.example", mixedOrigin),
+      ),
     )
   }
 
