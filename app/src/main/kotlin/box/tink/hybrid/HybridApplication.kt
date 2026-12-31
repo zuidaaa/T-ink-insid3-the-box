@@ -40,11 +40,15 @@ class HybridApplication : Application() {
     private set
   lateinit var mcpClient: McpClient
     private set
+  private lateinit var httpClient: OkHttpClient
+  private lateinit var lanHttpClient: OkHttpClient
+  private lateinit var networkChecker: AndroidNetworkChecker
 
   override fun onCreate() {
     super.onCreate()
     settingsStore = SecureSettingsStore(this)
     val client = baseClient()
+    httpClient = client
     val connectivity = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
     val lanSockets = LanSocketFactory(connectivity)
     val lanClient =
@@ -58,7 +62,9 @@ class HybridApplication : Application() {
           },
         )
         .build()
+    lanHttpClient = lanClient
     val network = AndroidNetworkChecker(this)
+    networkChecker = network
     mcpClient =
       McpClient(
         client = McpHttp.derive(client),
@@ -104,6 +110,16 @@ class HybridApplication : Application() {
         ),
       )
   }
+
+  fun snapshotOpenAiBackend(settings: box.tink.hybrid.data.AppSettings): OpenAiCompatBackend =
+    OpenAiCompatBackend(
+      baseUrl = { settings.openAiBaseUrl },
+      apiKey = { settings.openAiApiKey },
+      model = { settings.openAiModel },
+      network = networkChecker,
+      client = httpClient,
+      lanClient = lanHttpClient,
+    )
 
   private fun baseClient(): OkHttpClient =
     OkHttpClient.Builder()

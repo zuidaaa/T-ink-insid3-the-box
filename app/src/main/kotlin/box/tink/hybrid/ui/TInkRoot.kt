@@ -276,8 +276,10 @@ private fun ChatScreen(
           MessageBubble(message)
         }
         state.liveAssistant?.let { live ->
-          item(key = live.id) {
-            MessageBubble(live)
+          if (state.messages.none { it.id == live.id }) {
+            item(key = "live-${live.id}") {
+              MessageBubble(live)
+            }
           }
         }
         items(state.toolActivities, key = { it.id }) { activity ->

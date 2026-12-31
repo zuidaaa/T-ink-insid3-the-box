@@ -161,9 +161,9 @@ class ChatViewModel(private val app: HybridApplication) : ViewModel() {
         } catch (e: Exception) {
           _state.update { it.copy(error = e.message ?: "Unbekannter Fehler") }
         } finally {
-          pairingWait = null
-          approvalWait = null
           if (generation == sendGeneration) {
+            pairingWait = null
+            approvalWait = null
             _state.update {
               it.copy(
                 sending = false,
@@ -183,7 +183,6 @@ class ChatViewModel(private val app: HybridApplication) : ViewModel() {
     approvalWait?.cancel()
     pairingWait = null
     approvalWait = null
-    app.mcpClient.cancelInFlight()
     app.liteRtBackend.cancel()
     sendJob?.cancel()
     sendJob = null
@@ -234,6 +233,9 @@ class ChatViewModel(private val app: HybridApplication) : ViewModel() {
   }
 
   fun clearHistory() {
+    if (_state.value.sending) {
+      cancel()
+    }
     viewModelScope.launch { app.database.messages().clear() }
     _state.update {
       it.copy(
@@ -597,7 +599,7 @@ class ChatViewModel(private val app: HybridApplication) : ViewModel() {
     val assembled = StringBuilder()
     val runner =
       ToolChatRunner(
-        backend = app.openAiBackend,
+        backend = app.snapshotOpenAiBackend(settings),
         mcpClient = app.mcpClient,
       )
     val result =
@@ -664,8 +666,10 @@ class ChatViewModel(private val app: HybridApplication) : ViewModel() {
               return try {
                 deferred.await()
               } finally {
-                if (pairingWait === deferred) pairingWait = null
-                _state.update { it.copy(pendingLlmPairingBackend = null) }
+                if (generation == sendGeneration && pairingWait === deferred) {
+                  pairingWait = null
+                  _state.update { it.copy(pendingLlmPairingBackend = null) }
+                }
               }
             }
 
@@ -676,14 +680,17 @@ class ChatViewModel(private val app: HybridApplication) : ViewModel() {
               return try {
                 deferred.await()
               } finally {
-                if (approvalWait === deferred) approvalWait = null
-                _state.update { it.copy(pendingToolApproval = null) }
+                if (generation == sendGeneration && approvalWait === deferred) {
+                  approvalWait = null
+                  _state.update { it.copy(pendingToolApproval = null) }
+                }
               }
             }
 
             override fun currentMcpSettings(): McpSettings = app.settingsStore.loadMcpSettings()
           },
       )
+    if (generation != sendGeneration) return
     persistMcp(
       McpSettingsCodec.mergeTurnUpdates(
         live = app.settingsStore.loadMcpSettings(),
@@ -694,6 +701,7 @@ class ChatViewModel(private val app: HybridApplication) : ViewModel() {
     result.notice?.let { notice -> _state.update { it.copy(notice = notice) } }
     result.error?.let { error -> _state.update { it.copy(error = error) } }
     val finalText = result.finalAssistantText
+    _state.update { it.copy(liveAssistant = null) }
     if (finalText.isNotBlank()) {
       app.database.messages().insert(
         MessageEntity(
