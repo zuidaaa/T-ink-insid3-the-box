@@ -5,8 +5,9 @@ import okhttp3.Interceptor
 import okhttp3.Response
 
 /**
- * Re-checks every hop, including redirects. HTTPS is always allowed.
- * Cleartext is allowed only for LAN hosts. API keys are not forwarded to another host.
+ * Re-checks every hop, including redirects. HTTPS is always allowed for public hosts.
+ * Cleartext is allowed only for LAN hosts. A public origin must not redirect onto
+ * loopback, link-local, or the LAN. API keys are not forwarded to another host.
  *
  * The origin host travels in a request header that this interceptor removes
  * before the request leaves the device. Redirected requests keep the header
@@ -16,12 +17,8 @@ class RedirectPolicyInterceptor : Interceptor {
   override fun intercept(chain: Interceptor.Chain): Response {
     val request = chain.request()
     val url = request.url
-    if (!url.isHttps && !LanHostPolicy.isLanHost(url.host)) {
-      throw IOException(
-        "Cleartext-HTTP ist nur für private LAN-Adressen, localhost oder .local erlaubt.",
-      )
-    }
     val originHost = request.header(ORIGIN_HEADER) ?: url.host
+    RedirectHopPolicy.check(originHost, url.scheme, url.host)?.let { throw IOException(it) }
     val outbound =
       request.newBuilder()
         .removeHeader(ORIGIN_HEADER)
@@ -37,6 +34,22 @@ class RedirectPolicyInterceptor : Interceptor {
 
   companion object {
     const val ORIGIN_HEADER = "X-Tink-Origin-Host"
+  }
+}
+
+object RedirectHopPolicy {
+  const val LOCAL_REDIRECT =
+    "Weiterleitung von einem öffentlichen Host auf localhost, Link-Local oder das LAN ist nicht erlaubt."
+
+  fun check(originHost: String, hopScheme: String, hopHost: String): String? {
+    val hopLan = LanHostPolicy.isLanHost(hopHost)
+    if (!hopScheme.equals("https", ignoreCase = true) && !hopLan) {
+      return "Cleartext-HTTP ist nur für private LAN-Adressen, localhost oder .local erlaubt."
+    }
+    if (!LanHostPolicy.isLanHost(originHost) && hopLan) {
+      return LOCAL_REDIRECT
+    }
+    return null
   }
 }
 
