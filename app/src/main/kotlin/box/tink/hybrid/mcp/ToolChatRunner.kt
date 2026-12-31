@@ -76,6 +76,8 @@ interface ToolChatCallbacks {
   suspend fun awaitPairing(backendName: String): Boolean
 
   suspend fun awaitApproval(pending: PendingToolApproval): Boolean
+
+  fun currentMcpSettings(): McpSettings? = null
 }
 
 class ToolChatTimeoutException : Exception("Zeitüberschreitung bei der Tool-Verarbeitung.")
@@ -318,6 +320,22 @@ class ToolChatRunner(
             memory += toolResultMessage(call, text)
             continue
           }
+          val liveServer = liveAuthorizedServer(callbacks, resolved.server, call.name)
+          if (liveServer == null) {
+            val text = "MCP-Tool ist nicht mehr freigegeben."
+            callbacks.onActivity(
+              ToolActivity(
+                activityId,
+                resolved.server.displayName.ifBlank { "MCP-Server" },
+                call.name,
+                argumentsJson,
+                ToolActivityStatus.FAILED,
+                text,
+              ),
+            )
+            memory += toolResultMessage(call, text)
+            continue
+          }
           callbacks.onActivity(
             ToolActivity(
               activityId,
@@ -339,7 +357,7 @@ class ToolChatRunner(
           val outcome =
             try {
               timed {
-                val raw = mcpClient.callTool(resolved.server, call.name, parsedArgs)
+                val raw = mcpClient.callTool(liveServer, call.name, parsedArgs)
                 McpToolResultFormatter.format(raw)
               }
             } catch (e: CancellationException) {
@@ -456,6 +474,20 @@ class ToolChatRunner(
       byName = byName,
       invalidated = invalidated.distinct(),
     )
+  }
+
+  private fun liveAuthorizedServer(
+    callbacks: ToolChatCallbacks,
+    snapshotServer: McpServerConfig,
+    toolName: String,
+  ): McpServerConfig? {
+    val live = callbacks.currentMcpSettings() ?: return snapshotServer
+    if (!live.toolsEnabled) return null
+    val server = live.servers.find { it.id == snapshotServer.id } ?: return null
+    if (!server.enabled || !server.consentGranted) return null
+    if (server.url.trim() != snapshotServer.url.trim()) return null
+    if (server.approvedTools.none { it.name == toolName }) return null
+    return server
   }
 
   private fun parseArguments(raw: String): JsonObject? =

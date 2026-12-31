@@ -66,6 +66,37 @@ class ToolChatRunnerTest {
   }
 
   @Test
+  fun liveRevocationDuringApprovalDoesNotCallMcp() = runTest {
+    val llm = MockWebServer()
+    val mcp = MockWebServer()
+    llm.enqueue(toolCallSse("search", """{"q":"box"}"""))
+    llm.enqueue(textSse("Widerrufen."))
+    mcp.dispatcher = mcpDispatcher()
+    llm.start()
+    mcp.start()
+    try {
+      val start = snapshot(mcp, paired = true)
+      var live = start.mcp
+      val callbacks =
+        object : RecordingCallbacks(approve = true, pair = true) {
+          override suspend fun awaitApproval(pending: PendingToolApproval): Boolean {
+            live = live.copy(toolsEnabled = false)
+            return true
+          }
+
+          override fun currentMcpSettings(): McpSettings = live
+        }
+      val result = runner(llm, mcp).run(history(), start, callbacks)
+      assertEquals("Widerrufen.", result.finalAssistantText)
+      assertEquals(0, mcpCallCount(mcp))
+      assertTrue(result.memoryMessages.any { it.content.contains("nicht mehr freigegeben") })
+    } finally {
+      llm.shutdown()
+      mcp.shutdown()
+    }
+  }
+
+  @Test
   fun declinedApprovalDoesNotCallMcp() = runTest {
     val llm = MockWebServer()
     val mcp = MockWebServer()

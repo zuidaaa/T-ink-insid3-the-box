@@ -680,9 +680,17 @@ class ChatViewModel(private val app: HybridApplication) : ViewModel() {
                 _state.update { it.copy(pendingToolApproval = null) }
               }
             }
+
+            override fun currentMcpSettings(): McpSettings = app.settingsStore.loadMcpSettings()
           },
       )
-    persistMcp(result.updatedMcp)
+    persistMcp(
+      McpSettingsCodec.mergeTurnUpdates(
+        live = app.settingsStore.loadMcpSettings(),
+        snapshot = mcpSnapshot,
+        turn = result.updatedMcp,
+      ),
+    )
     result.notice?.let { notice -> _state.update { it.copy(notice = notice) } }
     result.error?.let { error -> _state.update { it.copy(error = error) } }
     val finalText = result.finalAssistantText
