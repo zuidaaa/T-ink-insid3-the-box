@@ -1,5 +1,6 @@
 package box.tink.hybrid.backend
 
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -15,6 +16,7 @@ import kotlinx.serialization.json.put
  */
 object LiteRtToolMapping {
   private val json = Json { ignoreUnknownKeys = true }
+  private val nextCallId = AtomicLong(1)
 
   fun toolDescriptionJson(definition: ToolDefinition): String =
     buildJsonObject {
@@ -26,7 +28,7 @@ object LiteRtToolMapping {
   fun toAppCalls(calls: List<Pair<String, Map<String, *>>>): List<ToolCall> =
     calls.mapIndexed { index, (name, arguments) ->
       ToolCall(
-        id = "call_${index}_$name",
+        id = "call_${nextCallId.getAndIncrement()}_${index}_$name",
         name = name,
         arguments = encodeArguments(arguments),
       )

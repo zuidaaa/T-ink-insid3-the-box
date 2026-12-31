@@ -4,6 +4,8 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class LiteRtToolMappingTest {
@@ -46,8 +48,15 @@ class LiteRtToolMappingTest {
   @Test
   fun liteRtCallsBecomeStableAppCalls() {
     val mapped = LiteRtToolMapping.toAppCalls(listOf("lookup" to mapOf("q" to "berlin")))
-    assertEquals("call_0_lookup", mapped.single().id)
     assertEquals("lookup", mapped.single().name)
     assertEquals("""{"q":"berlin"}""", mapped.single().arguments)
+    assertTrue(mapped.single().id.endsWith("_0_lookup"))
+  }
+
+  @Test
+  fun laterRoundsDoNotReuseEarlierToolIds() {
+    val first = LiteRtToolMapping.toAppCalls(listOf("lookup" to mapOf("q" to "berlin")))
+    val second = LiteRtToolMapping.toAppCalls(listOf("lookup" to mapOf("q" to "hamburg")))
+    assertNotEquals(first.single().id, second.single().id)
   }
 }

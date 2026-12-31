@@ -576,5 +576,9 @@ class ToolChatRunner(
   companion object {
     const val MAX_TOOL_CALLS = 4
     const val ACTIVE_TIMEOUT_MS = 60_000L
+    const val ON_DEVICE_ACTIVE_TIMEOUT_MS = 180_000L
+
+    fun timeoutMsFor(backend: BackendId): Long =
+      if (backend == BackendId.ON_DEVICE) ON_DEVICE_ACTIVE_TIMEOUT_MS else ACTIVE_TIMEOUT_MS
   }
 }
