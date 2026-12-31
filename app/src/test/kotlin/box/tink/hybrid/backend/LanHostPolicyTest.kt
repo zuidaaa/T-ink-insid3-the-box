@@ -1,6 +1,7 @@
 package box.tink.hybrid.backend
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -45,5 +46,44 @@ class LanHostPolicyTest {
   fun rejectsEmptyHost() {
     val result = LanHostPolicy.resolve("  ")
     assertTrue(result is LanHostResult.Rejected)
+  }
+
+  @Test
+  fun mcpDefaultsToHttpsAndPreservesPath() {
+    val result = LanHostPolicy.resolveMcp("mcp.example.com/mcp")
+    assertTrue(result is McpUrlResult.Ok)
+    val endpoint = (result as McpUrlResult.Ok).endpoint
+    assertEquals("https", endpoint.scheme)
+    assertEquals(443, endpoint.port)
+    assertEquals("/mcp", endpoint.path)
+    assertEquals("https://mcp.example.com/mcp", endpoint.url)
+    assertFalse(endpoint.cleartextWarning)
+  }
+
+  @Test
+  fun mcpRequiresHttpsForPublicHosts() {
+    val result = LanHostPolicy.resolveMcp("http://mcp.example.com/mcp")
+    assertTrue(result is McpUrlResult.Rejected)
+    assertTrue((result as McpUrlResult.Rejected).reason.contains("HTTPS"))
+  }
+
+  @Test
+  fun mcpAllowsLanHttpWithCleartextWarning() {
+    val result = LanHostPolicy.resolveMcp("http://192.168.1.20:8080/mcp")
+    assertTrue(result is McpUrlResult.Ok)
+    val endpoint = (result as McpUrlResult.Ok).endpoint
+    assertEquals("http", endpoint.scheme)
+    assertEquals("/mcp", endpoint.path)
+    assertEquals("http://192.168.1.20:8080/mcp", endpoint.url)
+    assertTrue(endpoint.cleartextWarning)
+  }
+
+  @Test
+  fun mcpRejectsEmbeddedCredentialsAndUnsupportedSchemes() {
+    val credentials = LanHostPolicy.resolveMcp("https://user:secret@mcp.example.com/mcp")
+    assertTrue(credentials is McpUrlResult.Rejected)
+    assertTrue((credentials as McpUrlResult.Rejected).reason.contains("Zugangsdaten"))
+    val scheme = LanHostPolicy.resolveMcp("ftp://mcp.example.com/mcp")
+    assertTrue(scheme is McpUrlResult.Rejected)
   }
 }

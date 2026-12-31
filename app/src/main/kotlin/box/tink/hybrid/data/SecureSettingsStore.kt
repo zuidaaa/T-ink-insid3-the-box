@@ -5,6 +5,8 @@ import android.content.SharedPreferences
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import box.tink.hybrid.backend.BackendId
+import box.tink.hybrid.mcp.McpSettings
+import box.tink.hybrid.mcp.McpSettingsCodec
 
 data class AppSettings(
   val selectedBackend: BackendId = BackendId.ON_DEVICE,
@@ -62,6 +64,12 @@ class SecureSettingsStore(context: Context) {
       .apply()
   }
 
+  fun loadMcpSettings(): McpSettings = McpSettingsCodec.decode(prefs.getString(KEY_MCP_SERVERS, null))
+
+  fun saveMcpSettings(settings: McpSettings) {
+    prefs.edit().putString(KEY_MCP_SERVERS, McpSettingsCodec.encode(settings)).apply()
+  }
+
   companion object {
     private const val KEY_BACKEND = "backend"
     private const val KEY_GEMINI = "gemini_key"
@@ -71,5 +79,6 @@ class SecureSettingsStore(context: Context) {
     private const val KEY_OLLAMA_HOST = "ollama_host"
     private const val KEY_OLLAMA_MODEL = "ollama_model"
     private const val KEY_DOWNLOAD_URL = "download_url"
+    const val KEY_MCP_SERVERS = "mcp_servers"
   }
 }

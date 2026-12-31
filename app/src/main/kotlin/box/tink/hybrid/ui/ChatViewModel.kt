@@ -8,11 +8,20 @@ import box.tink.hybrid.backend.BackendId
 import box.tink.hybrid.backend.ChatEvent
 import box.tink.hybrid.backend.ChatMessage
 import box.tink.hybrid.backend.ChatRole
+import box.tink.hybrid.backend.LanHostPolicy
+import box.tink.hybrid.backend.McpUrlResult
+import box.tink.hybrid.backend.redactSecrets
 import box.tink.hybrid.data.AppSettings
 import box.tink.hybrid.data.DownloadProgress
 import box.tink.hybrid.data.MessageEntity
 import box.tink.hybrid.data.ModelStore
 import box.tink.hybrid.data.StoredModel
+import box.tink.hybrid.mcp.ApprovedMcpTool
+import box.tink.hybrid.mcp.DiscoveredMcpTool
+import box.tink.hybrid.mcp.McpServerConfig
+import box.tink.hybrid.mcp.McpSettings
+import box.tink.hybrid.mcp.McpSettingsCodec
+import box.tink.hybrid.mcp.McpToolPolicy
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -44,6 +53,13 @@ data class ChatUiState(
   val downloadTotal: Long? = null,
   val showSizeWarning: SizeWarningAction? = null,
   val pendingImport: Boolean = false,
+  val mcp: McpSettings = McpSettings(),
+  val mcpHeaderDrafts: Map<String, String> = emptyMap(),
+  val mcpDiscovering: Boolean = false,
+  val mcpStatus: String? = null,
+  val mcpTools: Map<String, List<DiscoveredMcpTool>> = emptyMap(),
+  val mcpInvalidated: Map<String, List<String>> = emptyMap(),
+  val mcpConsentServerId: String? = null,
 )
 
 sealed class SizeWarningAction {
@@ -53,7 +69,15 @@ sealed class SizeWarningAction {
 }
 
 class ChatViewModel(private val app: HybridApplication) : ViewModel() {
-  private val _state = MutableStateFlow(ChatUiState(settings = app.settingsStore.load()))
+  private val initialMcp = app.settingsStore.loadMcpSettings()
+  private val _state =
+    MutableStateFlow(
+      ChatUiState(
+        settings = app.settingsStore.load(),
+        mcp = initialMcp,
+        mcpHeaderDrafts = initialMcp.servers.associate { it.id to McpSettingsCodec.formatHeaders(it.headers) },
+      ),
+    )
   val state: StateFlow<ChatUiState> = _state.asStateFlow()
 
   private var sendJob: Job? = null
@@ -222,6 +246,129 @@ class ChatViewModel(private val app: HybridApplication) : ViewModel() {
     }
   }
 
+  fun setMcpToolsEnabled(enabled: Boolean) {
+    persistMcp(_state.value.mcp.copy(toolsEnabled = enabled))
+  }
+
+  fun addMcpServer() {
+    val server =
+      McpServerConfig(
+        id = UUID.randomUUID().toString(),
+        displayName = "MCP-Server",
+        enabled = true,
+      )
+    persistMcp(_state.value.mcp.copy(servers = _state.value.mcp.servers + server))
+    _state.update { it.copy(mcpHeaderDrafts = it.mcpHeaderDrafts + (server.id to "")) }
+  }
+
+  fun updateMcpServer(id: String, transform: (McpServerConfig) -> McpServerConfig) {
+    val current = _state.value.mcp.servers.find { it.id == id } ?: return
+    val next = transform(current)
+    persistMcp(McpSettingsCodec.upsertServer(_state.value.mcp, next))
+    if (current.url.trim() != next.url.trim()) {
+      _state.update {
+        it.copy(
+          mcpTools = it.mcpTools - id,
+          mcpInvalidated = it.mcpInvalidated - id,
+          mcpStatus = "URL geändert. Zustimmung und Tool-Freigaben wurden zurückgesetzt.",
+        )
+      }
+    }
+  }
+
+  fun updateMcpHeaderDraft(id: String, value: String) {
+    _state.update { it.copy(mcpHeaderDrafts = it.mcpHeaderDrafts + (id to value)) }
+  }
+
+  fun saveMcpServer(id: String): Boolean {
+    val current = _state.value.mcp.servers.find { it.id == id } ?: return false
+    val headers = McpSettingsCodec.parseHeaders(_state.value.mcpHeaderDrafts[id].orEmpty())
+    val resolved = LanHostPolicy.resolveMcp(current.url)
+    if (current.url.isNotBlank() && resolved is McpUrlResult.Rejected) {
+      _state.update { it.copy(error = resolved.reason, mcpStatus = resolved.reason) }
+      return false
+    }
+    val storedUrl =
+      if (resolved is McpUrlResult.Ok) resolved.endpoint.url else current.url.trim()
+    persistMcp(
+      McpSettingsCodec.upsertServer(
+        _state.value.mcp,
+        current.copy(url = storedUrl, headers = headers),
+      ),
+    )
+    _state.update {
+      it.copy(
+        error = null,
+        mcpStatus = "MCP-Server gespeichert. Es wurde keine Verbindung aufgebaut.",
+      )
+    }
+    return true
+  }
+
+  fun removeMcpServer(id: String) {
+    persistMcp(_state.value.mcp.copy(servers = _state.value.mcp.servers.filterNot { it.id == id }))
+    _state.update {
+      it.copy(
+        mcpHeaderDrafts = it.mcpHeaderDrafts - id,
+        mcpTools = it.mcpTools - id,
+        mcpInvalidated = it.mcpInvalidated - id,
+        mcpConsentServerId = if (it.mcpConsentServerId == id) null else it.mcpConsentServerId,
+      )
+    }
+  }
+
+  fun requestMcpDiscover(id: String) {
+    if (!saveMcpServer(id)) return
+    val server = app.settingsStore.loadMcpSettings().servers.find { it.id == id } ?: return
+    if (server.url.isBlank()) {
+      _state.update { it.copy(error = "MCP-Server-URL fehlt.", mcpStatus = "MCP-Server-URL fehlt.") }
+      return
+    }
+    val resolved = LanHostPolicy.resolveMcp(server.url)
+    if (resolved is McpUrlResult.Rejected) {
+      _state.update { it.copy(error = resolved.reason, mcpStatus = resolved.reason) }
+      return
+    }
+    if (!server.consentGranted) {
+      _state.update { it.copy(mcpConsentServerId = id, error = null) }
+      return
+    }
+    discoverMcp(id)
+  }
+
+  fun dismissMcpConsent() {
+    _state.update { it.copy(mcpConsentServerId = null) }
+  }
+
+  fun confirmMcpConsent() {
+    val id = _state.value.mcpConsentServerId ?: return
+    val server = _state.value.mcp.servers.find { it.id == id } ?: return
+    persistMcp(McpSettingsCodec.upsertServer(_state.value.mcp, server.copy(consentGranted = true)))
+    _state.update { it.copy(mcpConsentServerId = null) }
+    discoverMcp(id)
+  }
+
+  fun setMcpToolApproved(serverId: String, toolName: String, approved: Boolean) {
+    val server = _state.value.mcp.servers.find { it.id == serverId } ?: return
+    val discovered = _state.value.mcpTools[serverId]?.find { it.tool.name == toolName } ?: return
+    if (approved && !discovered.eligible) return
+    val nextApprovals =
+      if (approved) {
+        val approval = McpToolPolicy.approve(discovered) ?: return
+        server.approvedTools.filterNot { it.name == toolName } + approval
+      } else {
+        server.approvedTools.filterNot { it.name == toolName }
+      }
+    persistMcp(McpSettingsCodec.upsertServer(_state.value.mcp, server.copy(approvedTools = nextApprovals)))
+    _state.update { state ->
+      val tools =
+        state.mcpTools[serverId]?.map { tool ->
+          if (tool.tool.name == toolName) tool.copy(approved = approved && tool.eligible, invalidated = false) else tool
+        } ?: return@update state
+      state.copy(mcpTools = state.mcpTools + (serverId to tools))
+    }
+  }
+
   fun checkOllama() {
     viewModelScope.launch {
       persist(_state.value.settings)
@@ -316,6 +463,55 @@ class ChatViewModel(private val app: HybridApplication) : ViewModel() {
   private fun persist(settings: AppSettings) {
     app.settingsStore.save(settings)
     _state.update { it.copy(settings = settings) }
+  }
+
+  private fun persistMcp(settings: McpSettings) {
+    app.settingsStore.saveMcpSettings(settings)
+    _state.update { it.copy(mcp = settings) }
+  }
+
+  private fun discoverMcp(id: String) {
+    val server = app.settingsStore.loadMcpSettings().servers.find { it.id == id } ?: return
+    _state.update { it.copy(mcpDiscovering = true, mcpStatus = "MCP-Server wird geprüft…", error = null) }
+    viewModelScope.launch {
+      try {
+        val result = app.mcpClient.discoverTools(server)
+        val kept =
+          result.tools.filter { it.approved }.map { ApprovedMcpTool(it.tool.name, it.fingerprint) }
+        val latest = app.settingsStore.loadMcpSettings()
+        val current = latest.servers.find { it.id == id } ?: server
+        persistMcp(McpSettingsCodec.upsertServer(latest, current.copy(approvedTools = kept)))
+        val notice =
+          if (result.invalidatedNames.isEmpty()) {
+            null
+          } else {
+            "Zuvor freigegebene Tools wurden deaktiviert, weil sich Name, Beschreibung, Schema oder Annotationen geändert haben: ${result.invalidatedNames.joinToString()}."
+          }
+        val cleartext =
+          if (result.cleartextWarning) {
+            " Hinweis: Cleartext-HTTP im LAN."
+          } else {
+            ""
+          }
+        _state.update {
+          it.copy(
+            mcpTools = it.mcpTools + (id to result.tools),
+            mcpInvalidated = it.mcpInvalidated + (id to result.invalidatedNames),
+            mcpStatus = "Server erreichbar. ${result.tools.size} Tool(s).$cleartext",
+            notice = notice,
+            error = null,
+          )
+        }
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        val secrets = McpSettingsCodec.secretsOf(server)
+        val message = redactSecrets(e.message ?: "MCP-Server nicht erreichbar.", secrets)
+        _state.update { it.copy(mcpStatus = message, error = message) }
+      } finally {
+        _state.update { it.copy(mcpDiscovering = false) }
+      }
+    }
   }
 
   private fun refreshModels() {
