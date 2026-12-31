@@ -80,10 +80,18 @@ class MissingConfigErrorTest {
   @Test
   fun ollamaMissingNetwork() = runTest {
     val events =
-      OllamaLanBackend({ "192.168.0.10" }, { "llama" }, offline, client)
+      OllamaLanBackend({ "https://ollama.example.com" }, { "llama" }, offline, client)
         .streamChat(listOf(ChatMessage(ChatRole.USER, "hi")))
         .toList()
     assertEquals(ChatEvent.Error(BackendPreconditions.MISSING_NETWORK), events.single())
+  }
+
+  @Test
+  fun lanOllamaDoesNotRequireInternet() {
+    assertEquals(
+      null,
+      BackendPreconditions.ollama("192.168.0.10", "llama", online = false, localEndpoint = true),
+    )
   }
 
   @Test

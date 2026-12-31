@@ -1,6 +1,7 @@
 package box.tink.hybrid.backend
 
 import java.net.URI
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.serialization.json.JsonPrimitive
@@ -17,16 +18,19 @@ class OpenAiCompatBackend(
   private val model: () -> String,
   private val network: NetworkChecker,
   private val client: OkHttpClient,
+  private val lanClient: OkHttpClient = client,
 ) : LlmBackend {
   override fun streamChat(messages: List<ChatMessage>): Flow<ChatEvent> = flow {
     val base = baseUrl().trim()
     val key = apiKey()
     val modelName = model().trim()
-    BackendPreconditions.openAi(base, key, modelName, network.isOnline())?.let {
+    val normalized = normalizeBaseUrl(base)
+    val host = normalized?.let { URI(it).host }
+    val local = host != null && LanHostPolicy.isLanHost(host)
+    BackendPreconditions.openAi(base, key, modelName, network.isOnline(), local)?.let {
       emit(it)
       return@flow
     }
-    val normalized = normalizeBaseUrl(base)
     if (normalized == null) {
       emit(ChatEvent.Error("Ungültige OpenAI-Base-URL. Öffentliche Hosts brauchen HTTPS."))
       return@flow
@@ -67,7 +71,8 @@ class OpenAiCompatBackend(
         .build()
     val parser = SseParser()
     try {
-      client.streamLines(request).collect { line ->
+      val http = if (local) lanClient else client
+      http.streamLines(request).collect { line ->
         parser.accept(line).forEach { data ->
           parseOpenAiDelta(data)?.let { emit(ChatEvent.Token(it)) }
         }
@@ -76,7 +81,10 @@ class OpenAiCompatBackend(
         parseOpenAiDelta(data)?.let { emit(ChatEvent.Token(it)) }
       }
       emit(ChatEvent.Completed("stop"))
+    } catch (e: CancellationException) {
+      throw e
     } catch (e: Exception) {
+      rethrowIfCancelled(e)
       emit(ChatEvent.Error(redactSecrets(e.message ?: "OpenAI-Fehler", listOf(key))))
     }
   }

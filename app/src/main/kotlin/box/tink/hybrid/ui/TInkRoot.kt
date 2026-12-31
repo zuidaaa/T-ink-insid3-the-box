@@ -262,9 +262,10 @@ private fun SettingsScreen(
         label = { Text("HTTPS-Download-URL") },
       )
       Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Button(onClick = onImport) { Text("Importieren") }
-        Button(onClick = onDownload) { Text("Herunterladen") }
-        OutlinedButton(onClick = onDeleteModels, enabled = state.models.isNotEmpty()) {
+        val modelActionsEnabled = !state.sending && state.downloadBytes == null
+        Button(onClick = onImport, enabled = modelActionsEnabled) { Text("Importieren") }
+        Button(onClick = onDownload, enabled = modelActionsEnabled) { Text("Herunterladen") }
+        OutlinedButton(onClick = onDeleteModels, enabled = modelActionsEnabled && state.models.isNotEmpty()) {
           Text("Löschen")
         }
       }

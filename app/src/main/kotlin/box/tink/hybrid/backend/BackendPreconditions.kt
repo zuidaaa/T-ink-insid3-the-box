@@ -17,18 +17,24 @@ object BackendPreconditions {
     return null
   }
 
-  fun openAi(baseUrl: String, apiKey: String, model: String, online: Boolean): ChatEvent.Error? {
+  fun openAi(
+    baseUrl: String,
+    apiKey: String,
+    model: String,
+    online: Boolean,
+    localEndpoint: Boolean = false,
+  ): ChatEvent.Error? {
     if (baseUrl.isBlank()) return ChatEvent.Error(MISSING_OPENAI_BASE)
     if (apiKey.isBlank()) return ChatEvent.Error(MISSING_OPENAI_KEY)
     if (model.isBlank()) return ChatEvent.Error(MISSING_OPENAI_MODEL)
-    if (!online) return ChatEvent.Error(MISSING_NETWORK)
+    if (!online && !localEndpoint) return ChatEvent.Error(MISSING_NETWORK)
     return null
   }
 
-  fun ollama(host: String, model: String, online: Boolean, loopback: Boolean): ChatEvent.Error? {
+  fun ollama(host: String, model: String, online: Boolean, localEndpoint: Boolean): ChatEvent.Error? {
     if (host.isBlank()) return ChatEvent.Error(MISSING_OLLAMA_HOST)
     if (model.isBlank()) return ChatEvent.Error(MISSING_OLLAMA_MODEL)
-    if (!online && !loopback) return ChatEvent.Error(MISSING_NETWORK)
+    if (!online && !localEndpoint) return ChatEvent.Error(MISSING_NETWORK)
     return null
   }
 

@@ -1,6 +1,8 @@
 package box.tink.hybrid
 
 import android.app.Application
+import android.content.Context
+import android.net.ConnectivityManager
 import androidx.room.Room
 import box.tink.hybrid.backend.BackendId
 import box.tink.hybrid.backend.BackendRouter
@@ -8,11 +10,15 @@ import box.tink.hybrid.backend.GeminiBackend
 import box.tink.hybrid.backend.LiteRtBackend
 import box.tink.hybrid.backend.OllamaLanBackend
 import box.tink.hybrid.backend.OpenAiCompatBackend
+import box.tink.hybrid.backend.OriginHostInterceptor
+import box.tink.hybrid.backend.RedirectPolicyInterceptor
 import box.tink.hybrid.data.AndroidNetworkChecker
 import box.tink.hybrid.data.ChatDatabase
+import box.tink.hybrid.data.LanSocketFactory
 import box.tink.hybrid.data.ModelStore
 import box.tink.hybrid.data.SecureSettingsStore
 import java.util.concurrent.TimeUnit
+import okhttp3.Dns
 import okhttp3.OkHttpClient
 
 class HybridApplication : Application() {
@@ -32,11 +38,19 @@ class HybridApplication : Application() {
   override fun onCreate() {
     super.onCreate()
     settingsStore = SecureSettingsStore(this)
-    val client =
-      OkHttpClient.Builder()
-        .connectTimeout(30, TimeUnit.SECONDS)
-        .readTimeout(0, TimeUnit.MILLISECONDS)
-        .writeTimeout(30, TimeUnit.SECONDS)
+    val client = baseClient()
+    val connectivity = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+    val lanSockets = LanSocketFactory(connectivity)
+    val lanClient =
+      client.newBuilder()
+        .socketFactory(lanSockets)
+        .dns(
+          object : Dns {
+            override fun lookup(hostname: String) =
+              lanSockets.lanNetwork()?.getAllByName(hostname)?.toList()
+                ?: Dns.SYSTEM.lookup(hostname)
+          },
+        )
         .build()
     modelStore = ModelStore(this, client)
     database =
@@ -51,6 +65,7 @@ class HybridApplication : Application() {
         model = { settingsStore.load().ollamaModel },
         network = network,
         client = client,
+        lanClient = lanClient,
       )
     val gemini =
       GeminiBackend(
@@ -65,6 +80,7 @@ class HybridApplication : Application() {
         model = { settingsStore.load().openAiModel },
         network = network,
         client = client,
+        lanClient = lanClient,
       )
     router =
       BackendRouter(
@@ -76,4 +92,13 @@ class HybridApplication : Application() {
         ),
       )
   }
+
+  private fun baseClient(): OkHttpClient =
+    OkHttpClient.Builder()
+      .connectTimeout(30, TimeUnit.SECONDS)
+      .readTimeout(0, TimeUnit.MILLISECONDS)
+      .writeTimeout(30, TimeUnit.SECONDS)
+      .addInterceptor(OriginHostInterceptor())
+      .addNetworkInterceptor(RedirectPolicyInterceptor())
+      .build()
 }

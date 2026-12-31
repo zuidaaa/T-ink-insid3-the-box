@@ -1,5 +1,6 @@
 package box.tink.hybrid.backend
 
+import java.io.IOException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -11,7 +12,32 @@ import kotlinx.serialization.json.jsonPrimitive
 
 private val json = Json { ignoreUnknownKeys = true }
 
+fun parseProviderError(payload: String): String? {
+  val root =
+    try {
+      json.parseToJsonElement(payload)
+    } catch (_: Exception) {
+      return null
+    }
+  val obj = root as? JsonObject ?: return null
+  val error = obj["error"] ?: return null
+  val message =
+    when (error) {
+      is JsonPrimitive -> error.contentOrNull
+      is JsonObject ->
+        (error["message"] as? JsonPrimitive)?.contentOrNull
+          ?: error.toString()
+      else -> error.toString()
+    }
+  return message?.takeIf { it.isNotBlank() } ?: "Anbieterfehler ohne Meldung."
+}
+
+fun requireNoProviderError(payload: String) {
+  parseProviderError(payload)?.let { throw IOException(it) }
+}
+
 fun parseOpenAiDelta(payload: String): String? {
+  requireNoProviderError(payload)
   val root = json.parseToJsonElement(payload).jsonObject
   val choices = root["choices"] as? JsonArray ?: return null
   val first = choices.firstOrNull()?.jsonObject ?: return null
@@ -21,6 +47,7 @@ fun parseOpenAiDelta(payload: String): String? {
 }
 
 fun parseGeminiDelta(payload: String): String? {
+  requireNoProviderError(payload)
   val root = json.parseToJsonElement(payload).jsonObject
   val candidates = root["candidates"] as? JsonArray ?: return null
   val first = candidates.firstOrNull()?.jsonObject ?: return null
