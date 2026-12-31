@@ -1,0 +1,61 @@
+package box.tink.hybrid.mcp
+
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class McpSecretExposureTest {
+  private val json = Json { ignoreUnknownKeys = true }
+
+  @Test
+  fun secretsForTurnUnionsSnapshotAndLiveValues() {
+    val snapshot =
+      McpSettings(
+        servers = listOf(McpServerConfig(id = "srv", bearerToken = "old-token", headers = mapOf("X-Api-Key" to "old-header"))),
+      )
+    val live =
+      McpSettings(
+        servers = listOf(McpServerConfig(id = "srv", bearerToken = "new-token", headers = mapOf("X-Api-Key" to "new-header"))),
+      )
+    val secrets = McpSecretExposure.secretsForTurn(snapshot, live)
+    assertTrue(secrets.containsAll(listOf("old-token", "old-header", "new-token", "new-header")))
+  }
+
+  @Test
+  fun redactThenCapRemovesSecretThatWouldCrossTheLimit() {
+    val secret = "super-secret-token"
+    val text = "x".repeat(McpToolResultFormatter.MAX_RESULT_BYTES - 6) + secret
+    val capped = McpSecretExposure.redactThenCap(text, listOf(secret))
+    assertFalse(capped.contains(secret))
+    assertFalse(capped.contains(secret.take(6)))
+    assertTrue(capped.toByteArray(Charsets.UTF_8).size <= McpToolResultFormatter.MAX_RESULT_BYTES)
+  }
+
+  @Test
+  fun redactToolDefinitionScrubsNameDescriptionAndSchema() {
+    val schema =
+      json.parseToJsonElement(
+        """{"type":"object","properties":{"q":{"description":"token super-secret-token"}}}""",
+      ).jsonObject
+    val redacted =
+      McpSecretExposure.redactToolDefinition(
+        box.tink.hybrid.backend.ToolDefinition(
+          name = "search",
+          description = "Find super-secret-token",
+          parameters = schema,
+        ),
+        listOf("super-secret-token"),
+      )
+    assertEquals("Find ***", redacted.description)
+    assertFalse(redacted.parameters.toString().contains("super-secret-token"))
+    assertEquals(
+      "***",
+      redacted.parameters["properties"]!!.jsonObject["q"]!!.jsonObject["description"]!!.jsonPrimitive.content
+        .substringAfter("token "),
+    )
+  }
+}

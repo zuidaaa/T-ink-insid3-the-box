@@ -247,6 +247,107 @@ class ToolChatRunnerTest {
   }
 
   @Test
+  fun toolDefinitionsRedactMcpSecretsBeforeTheyReachTheBackend() = runTest {
+    val llm = MockWebServer()
+    val mcp = MockWebServer()
+    llm.enqueue(textSse("Ohne Tools."))
+    mcp.dispatcher =
+      mcpDispatcher(
+        description = "Find super-secret-token",
+        schemaJson =
+          """{"type":"object","properties":{"q":{"type":"string","description":"use header-secret"}}}""",
+      )
+    llm.start()
+    mcp.start()
+    try {
+      val start =
+        snapshot(
+          mcp,
+          paired = true,
+          bearerToken = "super-secret-token",
+          headerSecret = "header-secret",
+          description = "Find super-secret-token",
+          schemaJson =
+            """{"type":"object","properties":{"q":{"type":"string","description":"use header-secret"}}}""",
+        )
+      val result = runner(llm, mcp).run(history(), start, RecordingCallbacks(true, true))
+      assertEquals("Ohne Tools.", result.finalAssistantText)
+      val body = llm.takeRequest().body.readUtf8()
+      assertFalse(body.contains("super-secret-token"))
+      assertFalse(body.contains("header-secret"))
+      assertTrue(body.contains("***"))
+    } finally {
+      llm.shutdown()
+      mcp.shutdown()
+    }
+  }
+
+  @Test
+  fun truncatedToolResultDoesNotLeakSecretPrefix() = runTest {
+    val llm = MockWebServer()
+    val mcp = MockWebServer()
+    llm.enqueue(toolCallSse("search", """{"q":"box"}"""))
+    llm.enqueue(textSse("Gekuerzt."))
+    val secret = "super-secret-token"
+    val padded = "x".repeat(McpToolResultFormatter.MAX_RESULT_BYTES - 6) + secret
+    mcp.dispatcher = mcpDispatcher(callResult = padded)
+    llm.start()
+    mcp.start()
+    try {
+      val start = snapshot(mcp, paired = true, bearerToken = secret)
+      val result = runner(llm, mcp).run(history(), start, RecordingCallbacks(true, true))
+      val toolText = result.memoryMessages.single { it.role == ChatRole.TOOL }.content
+      assertFalse(toolText.contains(secret))
+      assertFalse(toolText.contains(secret.take(6)))
+      llm.takeRequest()
+      val followUp = llm.takeRequest().body.readUtf8()
+      assertFalse(followUp.contains(secret))
+      assertFalse(followUp.contains(secret.take(6)))
+    } finally {
+      llm.shutdown()
+      mcp.shutdown()
+    }
+  }
+
+  @Test
+  fun midFlightCredentialChangeStillRedactsSnapshotAndLiveSecrets() = runTest {
+    val llm = MockWebServer()
+    val mcp = MockWebServer()
+    llm.enqueue(toolCallSse("search", """{"q":"box"}"""))
+    llm.enqueue(textSse("Weiter."))
+    mcp.dispatcher = mcpDispatcher(callResult = "leak super-secret-token and rotated-token")
+    llm.start()
+    mcp.start()
+    try {
+      val start = snapshot(mcp, paired = true, bearerToken = "super-secret-token")
+      var live = start.mcp
+      val callbacks =
+        object : RecordingCallbacks(approve = true, pair = true) {
+          override suspend fun awaitApproval(pending: PendingToolApproval): Boolean {
+            live =
+              live.copy(
+                servers = live.servers.map { it.copy(bearerToken = "rotated-token") },
+              )
+            return true
+          }
+
+          override fun currentMcpSettings(): McpSettings = live
+        }
+      val result = runner(llm, mcp).run(history(), start, callbacks)
+      val toolText = result.memoryMessages.single { it.role == ChatRole.TOOL }.content
+      assertFalse(toolText.contains("super-secret-token"))
+      assertFalse(toolText.contains("rotated-token"))
+      llm.takeRequest()
+      val followUp = llm.takeRequest().body.readUtf8()
+      assertFalse(followUp.contains("super-secret-token"))
+      assertFalse(followUp.contains("rotated-token"))
+    } finally {
+      llm.shutdown()
+      mcp.shutdown()
+    }
+  }
+
+  @Test
   fun isErrorToolResultIsPassedBack() = runTest {
     val llm = MockWebServer()
     val mcp = MockWebServer()
@@ -465,8 +566,11 @@ class ToolChatRunnerTest {
     fingerprint: String? = null,
     bearerToken: String = "",
     headerSecret: String = "",
+    description: String = "Find",
+    schemaJson: String = """{"type":"object"}""",
   ): ToolChatSnapshot {
-    val tool = McpTool("search", "Find", buildJsonObject { put("type", "object") }, McpToolAnnotations(true, false, buildJsonObject {
+    val schema = json.parseToJsonElement(schemaJson).jsonObject
+    val tool = McpTool("search", description, schema, McpToolAnnotations(true, false, buildJsonObject {
       put("readOnlyHint", true)
       put("destructiveHint", false)
     }))
@@ -508,6 +612,7 @@ class ToolChatRunnerTest {
     description: String = "Find",
     callResult: String = "ok",
     isError: Boolean = false,
+    schemaJson: String = """{"type":"object"}""",
   ): Dispatcher =
     object : Dispatcher() {
       override fun dispatch(request: RecordedRequest): MockResponse {
@@ -524,7 +629,7 @@ class ToolChatRunnerTest {
           "tools/list" ->
             jsonResult(
               id,
-              """{"tools":[{"name":"search","description":"$description","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true,"destructiveHint":false}}]}""",
+              """{"tools":[{"name":"search","description":"$description","inputSchema":$schemaJson,"annotations":{"readOnlyHint":true,"destructiveHint":false}}]}""",
             )
           "tools/call" ->
             jsonResult(

@@ -121,7 +121,12 @@ class ChatTurnController(
     if (mcpPausedNotice != null && callbacks.isCurrent(generation)) {
       callbacks.onNotice(mcpPausedNotice)
     }
-    val runner = SequentialRefineRunner(router, backendId, sequentialTimeoutMs, onStopBackend)
+    val runner =
+      SequentialRefineRunner(router, backendId, sequentialTimeoutMs) {
+        if (callbacks.isCurrent(generation)) {
+          onStopBackend()
+        }
+      }
     try {
       val result =
         runner.run(

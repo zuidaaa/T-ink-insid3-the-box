@@ -66,6 +66,32 @@ fun redactSecrets(text: String, secrets: List<String>): String {
   return out
 }
 
+/**
+ * Redacts complete secrets, then strips any leftover secret prefix that a later
+ * truncation could otherwise leave at the end of [text].
+ */
+fun redactSecretsAndFragments(text: String, secrets: List<String>, minFragmentChars: Int = 4): String {
+  var out = redactSecrets(text, secrets)
+  val candidates = secrets.filter { it.length >= minFragmentChars }.sortedByDescending { it.length }
+  var guard = 0
+  while (guard++ < 8) {
+    var stripped = false
+    for (secret in candidates) {
+      val maxLen = minOf(secret.lastIndex, out.length)
+      for (len in maxLen downTo minFragmentChars) {
+        if (out.endsWith(secret.take(len))) {
+          out = out.dropLast(len) + "***"
+          stripped = true
+          break
+        }
+      }
+      if (stripped) break
+    }
+    if (!stripped) break
+  }
+  return out
+}
+
 /** User cancel and coroutine cancellation must not become a chat error. */
 suspend fun rethrowIfCancelled(error: Exception) {
   if (error is CancellationException) throw error

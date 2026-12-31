@@ -70,6 +70,7 @@ data class ChatUiState(
   val pendingToolApproval: PendingToolApproval? = null,
   val pendingLlmPairingBackend: String? = null,
   val sequentialTrace: SequentialTrace? = null,
+  val clearingHistory: Boolean = false,
 )
 
 sealed class SizeWarningAction {
@@ -90,9 +91,18 @@ class ChatViewModel(private val app: HybridApplication) : ViewModel() {
     )
   val state: StateFlow<ChatUiState> = _state.asStateFlow()
 
-  private var sendJob: Job? = null
+  private val sendClearGate = ChatSendClearGate()
+  private var sendJob: Job?
+    get() = sendClearGate.sendJob
+    set(value) {
+      sendClearGate.sendJob = value
+    }
   private var downloadJob: Job? = null
-  private var sendGeneration = 0
+  private var sendGeneration: Int
+    get() = sendClearGate.generation
+    set(value) {
+      // Generation is owned by ChatSendClearGate.
+    }
   private var mcpDiscoverGeneration = 0
   private var pairingWait: CompletableDeferred<Boolean>? = null
   private var approvalWait: CompletableDeferred<Boolean>? = null
@@ -131,11 +141,19 @@ class ChatViewModel(private val app: HybridApplication) : ViewModel() {
   }
 
   fun send() {
+    if (_state.value.clearingHistory) {
+      val pendingClear = sendClearGate.clearJob
+      viewModelScope.launch {
+        pendingClear?.join()
+        send()
+      }
+      return
+    }
     val text = _state.value.draft.trim()
     if (text.isEmpty() || _state.value.sending) return
     val settings = app.settingsStore.load()
     persist(settings)
-    val generation = ++sendGeneration
+    val generation = sendClearGate.nextGeneration()
     _state.update {
       it.copy(
         draft = "",
@@ -206,14 +224,12 @@ class ChatViewModel(private val app: HybridApplication) : ViewModel() {
   }
 
   fun cancel() {
-    sendGeneration++
+    sendClearGate.cancelSend()
     pairingWait?.cancel()
     approvalWait?.cancel()
     pairingWait = null
     approvalWait = null
     app.liteRtBackend.cancel()
-    sendJob?.cancel()
-    sendJob = null
     _state.update {
       it.copy(
         sending = false,
@@ -261,22 +277,29 @@ class ChatViewModel(private val app: HybridApplication) : ViewModel() {
   }
 
   fun clearHistory() {
-    val inFlight = sendJob
-    if (_state.value.sending) {
-      cancel()
-    }
-    viewModelScope.launch {
-      inFlight?.join()
-      app.database.messages().clear()
+    if (_state.value.clearingHistory) return
+    val sending = _state.value.sending
+    if (sending) {
+      pairingWait?.cancel()
+      approvalWait?.cancel()
+      pairingWait = null
+      approvalWait = null
+      app.liteRtBackend.cancel()
     }
     _state.update {
       it.copy(
+        sending = false,
+        clearingHistory = true,
         liveAssistant = null,
         toolActivities = emptyList(),
         pendingToolApproval = null,
         pendingLlmPairingBackend = null,
         sequentialTrace = null,
       )
+    }
+    sendClearGate.launchClear(viewModelScope, sending) {
+      app.database.messages().clear()
+      _state.update { it.copy(clearingHistory = false) }
     }
   }
 
@@ -497,7 +520,7 @@ class ChatViewModel(private val app: HybridApplication) : ViewModel() {
   }
 
   private fun refuseWhileBusy(): Boolean {
-    if (_state.value.sending) {
+    if (_state.value.sending || _state.value.clearingHistory) {
       _state.update { it.copy(error = "Bitte die laufende Antwort zuerst abbrechen.") }
       return true
     }

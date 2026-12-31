@@ -32,6 +32,10 @@ class LiteRtBackend(
   @Volatile var activeConversation: Conversation? = null
     private set
 
+  private val generations = NativeGenerationGuard()
+
+  @Volatile private var activeGenerationId: Long = 0
+
   override fun streamChat(messages: List<ChatMessage>): Flow<ChatEvent> =
     flow {
         val path = modelPath()
@@ -81,6 +85,7 @@ class LiteRtBackend(
             val conv = engine!!.createConversation(config)
             conversation = conv
             activeConversation = conv
+            activeGenerationId = generations.begin()
             conv.sendMessageStream(lastUser.content).collect { message ->
               if (message.finishReason == null) {
                 val text = message.toString()
@@ -99,6 +104,8 @@ class LiteRtBackend(
             rethrowIfCancelled(e)
             emit(ChatEvent.Error(e.message ?: "LiteRT-LM-Fehler"))
           } finally {
+            generations.end(activeGenerationId)
+            activeGenerationId = 0
             activeConversation = null
           }
         }
@@ -106,12 +113,19 @@ class LiteRtBackend(
       .flowOn(Dispatchers.IO)
 
   fun cancel() {
+    cancelOwned(generations.active)
+  }
+
+  fun cancelOwned(generationId: Long) {
+    if (!generations.shouldCancel(generationId)) return
     try {
       activeConversation?.cancelProcess()
     } catch (_: Exception) {
       // Cancellation is best-effort; the UI still stops collecting.
     }
   }
+
+  fun currentGenerationId(): Long = generations.active
 
   suspend fun unload() =
     withContext(Dispatchers.IO) {
